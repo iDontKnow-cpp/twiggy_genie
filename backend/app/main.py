@@ -1,4 +1,12 @@
-from fastapi import FastAPI, Router, HTTPException,Query
-from sqlalchemy.orm import Session
+from fastapi import FastAPI
+from app.routes import restaurants, orders
 
-from app import schemas
+app = FastAPI(title="Twiggy Genie API")
+
+app.include_router(restaurants.router)
+app.include_router(orders.router)
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}

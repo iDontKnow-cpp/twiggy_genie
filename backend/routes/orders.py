@@ -10,12 +10,12 @@ router = APIRouter(prefix="/api/orders", tags=["orders"])
 def create_order(payload: OrderCreate):
     """Create a new order."""
     return {
-        "order_id": f"ORD-{uuid4().hex[:8].upper()}",
+        "order_id": f"ORD-{uuid4().hex[:8].upper()}"1
         "status": OrderStatus.place,
         "restaurant_id": payload.restaurant_id,
         "customer_name": payload.customer_name,
         "customer_address": payload.customer_address,
         "items": [],       # populated after looking up dish IDs & prices
-        "total_amount": 0, # computed by the server, never from payload
+        "total_amount": 0.0, # computed by the server, never from payload
         "estimated_delivery_time": "30-40 mins",
     }

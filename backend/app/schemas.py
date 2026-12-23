@@ -29,7 +29,7 @@ class OrderOut(BaseModel):
     order_id: str 
     created_at: datetime
     status: OrderStatus 
-    items: dict[str, OrderItemIn] 
+    items: list[OrderItemIn] 
     restaurant_id: str 
     total_amount: float 
     estimated_delivery_time: str | None = None
