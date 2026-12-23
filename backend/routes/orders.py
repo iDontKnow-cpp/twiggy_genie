@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import uuid4
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, status
 
 from app.schemas import OrderCreate, OrderOut, OrderStatus
 
@@ -10,7 +10,8 @@ router = APIRouter(prefix="/api/orders", tags=["orders"])
 def create_order(payload: OrderCreate):
     """Create a new order."""
     return {
-        "order_id": f"ORD-{uuid4().hex[:8].upper()}"1
+        "order_id": f"ORD-{uuid4().hex[:8].upper()}",
+        "created_at": datetime.now(timezone.utc),
         "status": OrderStatus.place,
         "restaurant_id": payload.restaurant_id,
         "customer_name": payload.customer_name,
