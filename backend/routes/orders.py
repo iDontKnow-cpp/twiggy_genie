@@ -1,22 +1,71 @@
-from datetime import datetime, timezone
-from uuid import uuid4
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
-from app.schemas import OrderCreate, OrderOut, OrderStatus
+from app.auth import get_current_user
+from app.database import get_db
+from app.models import Order, User
+from app.schemas import OrderCreate, OrderOut
+from app.services import cancel_order_for_user, order_to_out, place_order_for_user
 
-router = APIRouter(prefix="/api/orders", tags=["orders"])
+router = APIRouter(prefix="/api/orders", tags=["Orders"])
+
 
 @router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
-def create_order(payload: OrderCreate):
-    """Create a new order."""
-    return {
-        "order_id": f"ORD-{uuid4().hex[:8].upper()}",
-        "created_at": datetime.now(timezone.utc),
-        "status": OrderStatus.place,
-        "restaurant_id": payload.restaurant_id,
-        "customer_name": payload.customer_name,
-        "customer_address": payload.customer_address,
-        "items": [],       # populated after looking up dish IDs & prices
-        "total_amount": 0.0, # computed by the server, never from payload
-        "estimated_delivery_time": "30-40 mins",
-    }
+def create_order(
+    payload: OrderCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create a new order for the logged-in user using server-calculated prices."""
+    return place_order_for_user(
+        user=current_user,
+        db=db,
+        customer_name=payload.customer_name,
+        customer_address=payload.customer_address,
+        items=payload.items,
+    )
+
+
+@router.get("", response_model=list[OrderOut])
+def list_orders(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List only the logged-in user's orders, newest first."""
+    orders = (
+        db.query(Order)
+        .filter(Order.user_id == current_user.id)
+        .order_by(Order.created_at.desc())
+        .all()
+    )
+    return [order_to_out(order) for order in orders]
+
+
+@router.get("/{order_id}", response_model=OrderOut)
+def get_order(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Get a single order owned by the logged-in user."""
+    order = (
+        db.query(Order)
+        .filter(Order.order_id == order_id, Order.user_id == current_user.id)
+        .first()
+    )
+    if not order:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+    return order_to_out(order)
+
+
+@router.post("/{order_id}/cancel", response_model=OrderOut)
+def cancel_order(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Cancel a pending (Placed) order owned by the logged-in user."""
+    return cancel_order_for_user(current_user, order_id, db)

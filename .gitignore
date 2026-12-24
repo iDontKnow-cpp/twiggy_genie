@@ -1,2 +1,22 @@
+# Environment variables / secrets
 .env
-.gitignore
+.env.*
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local databases
+*.db
+*.sqlite3
+
+# Frontend (Node / Vite)
+node_modules/
+frontend/dist/
+
+# OS / Editor files
+.DS_Store
+.vscode/
+.idea/
