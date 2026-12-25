@@ -1,10 +1,13 @@
+import json
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.agent import resume_agent, run_agent
+from app.agent import resume_agent, run_agent, stream_agent
 from app.auth import get_current_user
+from app.guardrails import check_user_input
 from app.models import User
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
@@ -22,26 +25,91 @@ class ApprovalRequest(BaseModel):
     mcp_token: str = Field(..., min_length=1, description="User's MCP bearer token")
 
 
-@router.post("")
-async def chat(
-    payload: ChatRequest,
-    current_user: User = Depends(get_current_user),
-):
-    """Send a message to the Twiggy Genie agent."""
-    prefix = f"user-{current_user.id}-"
-    thread_id = payload.thread_id or f"{prefix}{uuid4().hex[:8]}"
+def format_sse(event_name: str, data: dict) -> str:
+    """Format one Server-Sent Event block."""
+    return f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
 
-    # Ownership check: a user can only use their own thread IDs
+
+def _resolve_thread_id(current_user: User, requested_id: str | None) -> str:
+    """Ensure every chat thread belongs to the logged-in user."""
+    prefix = f"user-{current_user.id}-"
+    thread_id = requested_id or f"{prefix}{uuid4().hex[:8]}"
     if not thread_id.startswith(prefix):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this chat thread",
         )
+    return thread_id
+
+
+@router.post("")
+async def chat(
+    payload: ChatRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Send a message to the Twiggy Genie agent (non-streaming)."""
+    thread_id = _resolve_thread_id(current_user, payload.thread_id)
+
+    # Guardrail: refuse prompt-injection or off-topic requests immediately
+    is_allowed, refusal = check_user_input(payload.message)
+    if not is_allowed:
+        return {
+            "status": "completed",
+            "thread_id": thread_id,
+            "confirmation": None,
+            "reply": refusal,
+        }
 
     return await run_agent(
         user_message=payload.message,
         mcp_token=payload.mcp_token,
         thread_id=thread_id,
+    )
+
+
+@router.post("/stream")
+async def chat_stream(
+    payload: ChatRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Stream the agent's reply, tool-call statuses, and HITL approval requests
+    over Server-Sent Events (SSE).
+
+    Frontend note: use fetch() streaming instead of EventSource so you can send
+    the Authorization: Bearer <token> header.
+    """
+    thread_id = _resolve_thread_id(current_user, payload.thread_id)
+
+    # Guardrail: check user input before starting Gemini
+    is_allowed, refusal = check_user_input(payload.message)
+    if not is_allowed:
+        async def refusal_stream():
+            yield format_sse("meta", {"thread_id": thread_id})
+            yield format_sse("token", {"text": refusal})
+            yield format_sse("done", {"thread_id": thread_id, "reply": refusal})
+
+        return StreamingResponse(
+            refusal_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def event_generator():
+        try:
+            async for item in stream_agent(
+                user_message=payload.message,
+                mcp_token=payload.mcp_token,
+                thread_id=thread_id,
+            ):
+                yield format_sse(item["event"], item["data"])
+        except Exception as error:
+            yield format_sse("error", {"message": str(error)})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
@@ -53,7 +121,6 @@ async def approve_action(
     """Approve or reject a paused place_order or cancel_order action."""
     prefix = f"user-{current_user.id}-"
 
-    # Ownership check: prevent approving/rejecting another user's checkpoint
     if not payload.thread_id.startswith(prefix):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

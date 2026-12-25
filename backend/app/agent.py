@@ -3,6 +3,7 @@ import json
 import os
 from typing import Annotated, TypedDict
 
+from app.guardrails import clean_output_text, sanitize_tool_args
 from dotenv import load_dotenv
 from langchain.mcp import MCPAdapter
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -182,7 +183,8 @@ def build_agent_graph(tools: list, checkpointer=None):
 
         for tool_call in last_message.tool_calls:
             tool_name = tool_call["name"]
-            tool_args = tool_call["args"]
+            # Deterministic policy check: strip forbidden args (price, total, user_id, etc.)
+            tool_args = sanitize_tool_args(tool_name, tool_call["args"])
             tool_call_id = tool_call["id"]
 
             tool = tools_by_name.get(tool_name)
@@ -272,11 +274,12 @@ def format_agent_result(thread_id: str, result: dict) -> dict:
         }
 
     final_message = result["messages"][-1]
+    safe_reply = clean_output_text(str(final_message.content or ""), SYSTEM_PROMPT)
     return {
         "status": "completed",
         "thread_id": thread_id,
         "confirmation": None,
-        "reply": final_message.content,
+        "reply": safe_reply,
     }
 
 
@@ -324,3 +327,76 @@ async def resume_agent(
             )
 
     return format_agent_result(thread_id, result)
+
+
+# 12. Stream tokens, tool statuses, and HITL interrupts as simple SSE events
+async def stream_agent(
+    user_message: str,
+    mcp_token: str,
+    thread_id: str,
+):
+    """Yield simple event dicts so FastAPI can stream them over SSE."""
+    mcp_config = build_mcp_config(mcp_token)
+    config = {"configurable": {"thread_id": thread_id}}
+
+    yield {"event": "meta", "data": {"thread_id": thread_id}}
+
+    full_reply_parts: list[str] = []
+
+    async with AsyncPostgresSaver.from_conn_string(get_postgres_url()) as checkpointer:
+        await checkpointer.setup()
+        async with MCPAdapter(mcp_config) as adapter:
+            tools = await adapter.list_tools()
+            agent = build_agent_graph(tools, checkpointer=checkpointer)
+
+            async for event in agent.astream_events(
+                {"messages": [HumanMessage(content=user_message)]},
+                config=config,
+                version="v2",
+            ):
+                kind = event.get("event")
+
+                # Stream assistant text chunks as Gemini writes them
+                if kind == "on_chat_model_stream":
+                    chunk = event.get("data", {}).get("chunk")
+                    content = getattr(chunk, "content", "")
+                    if isinstance(content, str) and content:
+                        safe_chunk = clean_output_text(content, SYSTEM_PROMPT)
+                        full_reply_parts.append(safe_chunk)
+                        yield {"event": "token", "data": {"text": safe_chunk}}
+
+                # Tool started / finished status pills for the React UI
+                elif kind == "on_tool_start":
+                    yield {
+                        "event": "tool_start",
+                        "data": {"tool": event.get("name", "tool")},
+                    }
+                elif kind == "on_tool_end":
+                    output = str(event.get("data", {}).get("output", ""))
+                    is_error = '"ok": false' in output.lower()
+                    yield {
+                        "event": "tool_end",
+                        "data": {"tool": event.get("name", "tool"), "ok": not is_error},
+                    }
+
+            # Check if the graph paused at a HITL interrupt()
+            state = await agent.aget_state(config)
+            tasks = getattr(state, "tasks", ()) or ()
+            for task in tasks:
+                task_interrupts = getattr(task, "interrupts", ()) or ()
+                if task_interrupts:
+                    confirmation = task_interrupts[0].value
+                    yield {
+                        "event": "approval_required",
+                        "data": {
+                            "thread_id": thread_id,
+                            "confirmation": confirmation,
+                        },
+                    }
+                    return
+
+    final_reply = clean_output_text("".join(full_reply_parts), SYSTEM_PROMPT)
+    yield {
+        "event": "done",
+        "data": {"thread_id": thread_id, "reply": final_reply},
+    }
