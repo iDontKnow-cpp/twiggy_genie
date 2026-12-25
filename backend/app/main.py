@@ -5,7 +5,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import models  
 from app.database import Base, engine
-from routes import auth, cart, mcp, orders, restaurants
+from backend.mcp_server import server
+from routes import auth, cart, chat, orders, restaurants
 
 
 @asynccontextmanager
@@ -35,7 +36,8 @@ app.include_router(auth.router)
 app.include_router(restaurants.router)
 app.include_router(cart.router)
 app.include_router(orders.router)
-app.include_router(mcp.router)
+app.include_router(chat.router)
+app.include_router(server.router)
 
 
 @app.get("/health")

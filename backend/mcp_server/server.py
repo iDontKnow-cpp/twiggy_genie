@@ -11,6 +11,7 @@ from app.models import Dish, Order, Restaurant, User
 from app.services import (
     add_dish_to_cart,
     build_cart_out,
+    cancel_order_for_user,
     order_to_out,
     place_order_for_user,
     remove_dish_from_cart,
@@ -95,6 +96,17 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "order_id": {"type": "string", "description": "Order ID, e.g. ORD-A1B2C3D4"},
+            },
+            "required": ["order_id"],
+        },
+    },
+    {
+        "name": "cancel_order",
+        "description": "Cancel a pending (Placed) order owned by the authenticated user.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "description": "Order ID to cancel, e.g. ORD-A1B2C3D4"},
             },
             "required": ["order_id"],
         },
@@ -203,6 +215,10 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
         return order_to_out(order).model_dump(mode="json")
+
+    if name == "cancel_order":
+        order_id = str(args.get("order_id", "")).strip()
+        return cancel_order_for_user(current_user, order_id, db).model_dump(mode="json")
 
     raise HTTPException(status_code=400, detail=f"Unknown tool: {name}")
 

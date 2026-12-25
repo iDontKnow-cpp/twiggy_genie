@@ -7,21 +7,28 @@ from dotenv import load_dotenv
 from langchain.mcp import MCPAdapter
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import Command, interrupt
 
-# Load values from the .env file (GOOGLE_API_KEY, MCP_SERVER_URL, GEMINI_MODEL)
+# Load values from the .env file (GOOGLE_API_KEY, DATABASE_URL, MCP_SERVER_URL)
 load_dotenv()
 
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+DATABASE_URL = os.getenv("DATABASE_URL")
 MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4")
+
+# Tools that pause and wait for user Approve / Reject before writing to Postgres
+APPROVAL_REQUIRED_TOOLS = {"place_order", "cancel_order"}
 
 SYSTEM_PROMPT = (
     "You are Twiggy Genie, a helpful food ordering assistant. "
     "Use the available MCP tools to search restaurants, read menus, manage the "
-    "user's cart, place orders, and check order status. "
-    "Never invent prices or order totals; always use the values returned by the tools."
+    "user's cart, place orders, cancel orders, and check order status. "
+    "Never invent prices or order totals; always use the values returned by the tools. "
+    "If the user rejects a place_order or cancel_order action, acknowledge it politely."
 )
 
 
@@ -30,14 +37,43 @@ class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
 
 
-# 2. Create the Gemini LLM
+# 2. Helper to build a Postgres URL that langgraph-checkpoint-postgres understands
+def get_postgres_url() -> str:
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL is not set in .env")
+    # SQLAlchemy sometimes uses "postgresql+psycopg2://", so convert it to plain "postgresql://"
+    if DATABASE_URL.startswith("postgresql+psycopg2://"):
+        return DATABASE_URL.replace("postgresql+psycopg2://", "postgresql://", 1)
+    if DATABASE_URL.startswith("postgresql+psycopg://"):
+        return DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
+    return DATABASE_URL
+
+
+# 3. Helper to build the MCP config with the logged-in user's bearer token
+def build_mcp_config(mcp_token: str) -> dict:
+    if not mcp_token:
+        raise ValueError("mcp_token is required to call the authenticated /mcp server")
+    return {
+        "mcpServers": {
+            "twiggy": {
+                "url": MCP_SERVER_URL,
+                "transport": "http",
+                "headers": {
+                    "Authorization": f"Bearer {mcp_token}",
+                },
+            }
+        }
+    }
+
+
+# 4. Create the Gemini LLM
 def create_llm() -> ChatGoogleGenerativeAI:
     if not GOOGLE_API_KEY:
         raise ValueError("GOOGLE_API_KEY is not set in .env")
     return ChatGoogleGenerativeAI(model=GEMINI_MODEL, google_api_key=GOOGLE_API_KEY)
 
 
-# 3. Retry with exponential backoff when Gemini hits 429 RESOURCE_EXHAUSTED
+# 5. Retry with exponential backoff when Gemini hits 429 RESOURCE_EXHAUSTED
 def is_rate_limit_error(error: Exception) -> bool:
     text = str(error).upper()
     return "429" in text or "RESOURCE_EXHAUSTED" in text
@@ -62,8 +98,71 @@ async def call_gemini_with_retry(llm_with_tools, messages: list, max_retries: in
             await asyncio.sleep(wait_seconds)
 
 
-# 4. Build the LangGraph agent for one user session using their MCP bearer token
-def build_agent_graph(tools: list):
+# 6. Helper to safely parse JSON text returned by an MCP tool
+def parse_tool_json(raw_result) -> dict:
+    if isinstance(raw_result, dict):
+        return raw_result
+    if isinstance(raw_result, str):
+        try:
+            return json.loads(raw_result)
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+# 7. Build the confirmation payload shown to the user before Approve / Reject
+async def build_confirmation_payload(tool_name: str, tool_args: dict, tools_by_name: dict) -> dict:
+    """
+    Read fresh data from the server (never trust numbers from the LLM) so the
+    user sees the real items and server-verified total before approving.
+    """
+    if tool_name == "place_order":
+        cart_data = {}
+        get_cart_tool = tools_by_name.get("get_cart")
+        if get_cart_tool is not None:
+            raw_cart = await get_cart_tool.ainvoke({})
+            cart_data = parse_tool_json(raw_cart)
+
+        delivery_note = tool_args.get("customer_address") or "Using your saved delivery address"
+        return {
+            "action": "place_order",
+            "title": "Confirm Order Placement",
+            "items": cart_data.get("items", []),
+            "subtotal": cart_data.get("subtotal", 0.0),
+            "delivery_fee": cart_data.get("delivery_fee", 0.0),
+            "total_amount": cart_data.get("total_amount", 0.0),
+            "delivery_note": delivery_note,
+        }
+
+    if tool_name == "cancel_order":
+        order_id = tool_args.get("order_id", "")
+        order_data = {}
+        status_tool = tools_by_name.get("get_order_status")
+        if status_tool is not None and order_id:
+            raw_order = await status_tool.ainvoke({"order_id": order_id})
+            order_data = parse_tool_json(raw_order)
+
+        current_status = order_data.get("status", "Unknown")
+        return {
+            "action": "cancel_order",
+            "title": f"Confirm Cancellation of {order_id}",
+            "order_id": order_id,
+            "items": order_data.get("items", []),
+            "total_amount": order_data.get("total_amount", 0.0),
+            "delivery_note": f"Current status: {current_status}. Approving will cancel this order.",
+        }
+
+    return {
+        "action": tool_name,
+        "title": f"Confirm {tool_name}",
+        "items": [],
+        "total_amount": 0.0,
+        "delivery_note": json.dumps(tool_args),
+    }
+
+
+# 8. Build the LangGraph agent with HITL approval gate
+def build_agent_graph(tools: list, checkpointer=None):
     llm = create_llm()
     llm_with_tools = llm.bind_tools(tools)
 
@@ -76,7 +175,7 @@ def build_agent_graph(tools: list):
         ai_message = await call_gemini_with_retry(llm_with_tools, messages)
         return {"messages": [ai_message]}
 
-    # Node 2: Run the tools Gemini asked for, with structured error handling
+    # Node 2: Run read tools automatically, pause with interrupt() for mutating tools
     async def tools_node(state: AgentState):
         last_message = state["messages"][-1]
         tool_messages = []
@@ -94,38 +193,50 @@ def build_agent_graph(tools: list):
                     "error": f"Unknown tool: {tool_name}",
                 }
                 tool_messages.append(
-                    ToolMessage(
-                        content=json.dumps(payload),
-                        tool_call_id=tool_call_id,
-                    )
+                    ToolMessage(content=json.dumps(payload), tool_call_id=tool_call_id)
                 )
                 continue
 
+            # HITL Gate: pause here before running place_order or cancel_order
+            if tool_name in APPROVAL_REQUIRED_TOOLS:
+                confirmation = await build_confirmation_payload(
+                    tool_name, tool_args, tools_by_name
+                )
+                # LangGraph saves the checkpoint to Postgres and pauses here!
+                decision = interrupt(confirmation)
+
+                is_approved = isinstance(decision, dict) and decision.get("approved") is True
+                if not is_approved:
+                    # User clicked Reject -> do NOT touch Postgres
+                    payload = {
+                        "ok": False,
+                        "cancelled_by_user": True,
+                        "tool": tool_name,
+                        "message": "The user rejected this action. No changes were saved.",
+                    }
+                    tool_messages.append(
+                        ToolMessage(content=json.dumps(payload), tool_call_id=tool_call_id)
+                    )
+                    continue
+
+            # Either a read/cart tool, or a mutating tool the user just approved
             try:
                 result = await tool.ainvoke(tool_args)
                 tool_messages.append(
-                    ToolMessage(
-                        content=str(result),
-                        tool_call_id=tool_call_id,
-                    )
+                    ToolMessage(content=str(result), tool_call_id=tool_call_id)
                 )
             except Exception as error:
-                # Return a structured JSON error so Gemini can recover nicely
                 payload = {
                     "ok": False,
                     "tool": tool_name,
                     "error": str(error),
                 }
                 tool_messages.append(
-                    ToolMessage(
-                        content=json.dumps(payload),
-                        tool_call_id=tool_call_id,
-                    )
+                    ToolMessage(content=json.dumps(payload), tool_call_id=tool_call_id)
                 )
 
         return {"messages": tool_messages}
 
-    # Decide whether to run tools or finish
     def should_continue(state: AgentState):
         last_message = state["messages"][-1]
         if getattr(last_message, "tool_calls", None):
@@ -144,47 +255,72 @@ def build_agent_graph(tools: list):
     )
     graph.add_edge("tools", "assistant")
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
-# 5. Connect to the authenticated /mcp server for this user's session and run the agent
-async def run_agent(
-    user_message: str,
-    mcp_token: str,
-    history: list | None = None,
-) -> dict:
-    """
-    Run the LangGraph + Gemini agent for a logged-in user.
-
-    The user's MCP bearer token is sent in the Authorization header so every
-    tool call on /mcp runs strictly as that user.
-    """
-    if not mcp_token:
-        raise ValueError("mcp_token is required to call the authenticated /mcp server")
-
-    # Pass the user's bearer token per session to MCPAdapter
-    mcp_config = {
-        "mcpServers": {
-            "twiggy": {
-                "url": MCP_SERVER_URL,
-                "transport": "http",
-                "headers": {
-                    "Authorization": f"Bearer {mcp_token}",
-                },
-            }
+# 9. Format the graph output for FastAPI (handles both paused and finished states)
+def format_agent_result(thread_id: str, result: dict) -> dict:
+    interrupts = result.get("__interrupt__")
+    if interrupts:
+        first_interrupt = interrupts[0]
+        confirmation = getattr(first_interrupt, "value", first_interrupt)
+        return {
+            "status": "approval_required",
+            "thread_id": thread_id,
+            "confirmation": confirmation,
+            "reply": None,
         }
-    }
-
-    messages = list(history) if history else []
-    messages.append(HumanMessage(content=user_message))
-
-    async with MCPAdapter(mcp_config) as adapter:
-        tools = await adapter.list_tools()
-        agent = build_agent_graph(tools)
-        result = await agent.ainvoke({"messages": messages})
 
     final_message = result["messages"][-1]
     return {
+        "status": "completed",
+        "thread_id": thread_id,
+        "confirmation": None,
         "reply": final_message.content,
-        "messages": result["messages"],
     }
+
+
+# 10. Start or continue a chat turn (saves checkpoints in Postgres)
+async def run_agent(
+    user_message: str,
+    mcp_token: str,
+    thread_id: str,
+) -> dict:
+    """Send a user message to the LangGraph agent with Postgres checkpoints."""
+    mcp_config = build_mcp_config(mcp_token)
+    config = {"configurable": {"thread_id": thread_id}}
+
+    async with AsyncPostgresSaver.from_conn_string(get_postgres_url()) as checkpointer:
+        await checkpointer.setup()
+        async with MCPAdapter(mcp_config) as adapter:
+            tools = await adapter.list_tools()
+            agent = build_agent_graph(tools, checkpointer=checkpointer)
+            result = await agent.ainvoke(
+                {"messages": [HumanMessage(content=user_message)]},
+                config=config,
+            )
+
+    return format_agent_result(thread_id, result)
+
+
+# 11. Resume a paused HITL approval after the user clicks Approve or Reject
+async def resume_agent(
+    thread_id: str,
+    approved: bool,
+    mcp_token: str,
+) -> dict:
+    """Resume a paused LangGraph checkpoint stored in Postgres."""
+    mcp_config = build_mcp_config(mcp_token)
+    config = {"configurable": {"thread_id": thread_id}}
+
+    async with AsyncPostgresSaver.from_conn_string(get_postgres_url()) as checkpointer:
+        await checkpointer.setup()
+        async with MCPAdapter(mcp_config) as adapter:
+            tools = await adapter.list_tools()
+            agent = build_agent_graph(tools, checkpointer=checkpointer)
+            result = await agent.ainvoke(
+                Command(resume={"approved": approved}),
+                config=config,
+            )
+
+    return format_agent_result(thread_id, result)
