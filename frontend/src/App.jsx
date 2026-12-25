@@ -17,6 +17,7 @@ import {
 } from "./api.js";
 import AuthModal from "./components/AuthModal.jsx";
 import CartDrawer from "./components/CartDrawer.jsx";
+import ChatPanel from "./components/ChatPanel.jsx";
 import OrdersPanel from "./components/OrdersPanel.jsx";
 import SettingsModal from "./components/SettingsModal.jsx";
 
@@ -199,6 +200,12 @@ export default function App() {
           {user && (
             <>
               <button
+                className={activeTab === "chat" ? "btn-nav active" : "btn-nav"}
+                onClick={() => setActiveTab("chat")}
+              >
+                Genie Chat
+              </button>
+              <button
                 className={activeTab === "orders" ? "btn-nav active" : "btn-nav"}
                 onClick={() => setActiveTab("orders")}
               >
@@ -227,7 +234,9 @@ export default function App() {
         {notice && <div className="banner success">{notice}</div>}
         {error && <div className="banner error">{error}</div>}
 
-        {activeTab === "orders" && user ? (
+        {activeTab === "chat" && user ? (
+          <ChatPanel onOrderChanged={loadUserData} />
+        ) : activeTab === "orders" && user ? (
           <OrdersPanel
             orders={orders}
             onCancel={handleCancelOrder}

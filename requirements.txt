@@ -4,3 +4,9 @@ pydantic
 SQLAlchemy
 python-dotenv
 psycopg2-binary
+langgraph
+google-genai
+langchain[mcp]
+langchain-google-genai
+langgraph-checkpoint-postgres
+psycopg[binary,pool]

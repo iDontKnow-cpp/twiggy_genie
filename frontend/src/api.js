@@ -139,3 +139,27 @@ export function cancelOrder(orderId) {
     method: "POST",
   });
 }
+
+// ---------- AI Chat (with HITL Approval) ----------
+
+export function sendChatMessage(message, mcpToken, threadId = null) {
+  return request("/api/chat", {
+    method: "POST",
+    body: JSON.stringify({
+      message,
+      mcp_token: mcpToken,
+      thread_id: threadId,
+    }),
+  });
+}
+
+export function sendChatApproval(threadId, approved, mcpToken) {
+  return request("/api/chat/approve", {
+    method: "POST",
+    body: JSON.stringify({
+      thread_id: threadId,
+      approved,
+      mcp_token: mcpToken,
+    }),
+  });
+}
