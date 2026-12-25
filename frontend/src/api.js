@@ -163,3 +163,57 @@ export function sendChatApproval(threadId, approved, mcpToken) {
     }),
   });
 }
+
+// Stream SSE events using fetch() so we can send the Authorization Bearer header.
+export async function streamChatMessage(message, mcpToken, threadId, onEvent) {
+  const token = getSavedToken();
+  const headers = { "Content-Type": "application/json" };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await fetch("/api/chat/stream", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      message,
+      mcp_token: mcpToken,
+      thread_id: threadId,
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(errText || `Stream request failed (${response.status})`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() || "";
+
+    for (const block of blocks) {
+      let eventName = "message";
+      let dataLine = "";
+
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLine += line.slice(5).trim();
+        }
+      }
+
+      if (dataLine) {
+        onEvent(eventName, JSON.parse(dataLine));
+      }
+    }
+  }
+}

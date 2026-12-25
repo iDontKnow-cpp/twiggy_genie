@@ -235,7 +235,14 @@ export default function App() {
         {error && <div className="banner error">{error}</div>}
 
         {activeTab === "chat" && user ? (
-          <ChatPanel onOrderChanged={loadUserData} />
+          <ChatPanel
+            cart={cart}
+            onUpdateQty={handleUpdateQty}
+            onRemove={handleRemoveFromCart}
+            onClearCart={handleClearCart}
+            onRefreshCart={loadUserData}
+            onOrderChanged={loadUserData}
+          />
         ) : activeTab === "orders" && user ? (
           <OrdersPanel
             orders={orders}
