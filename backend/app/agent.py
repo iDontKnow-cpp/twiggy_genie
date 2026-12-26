@@ -2,25 +2,33 @@ import asyncio
 import json
 import os
 import re
-from typing import Annotated, TypedDict
+from typing import Required, TypedDict, Annotated
 
 from app.guardrails import clean_output_text, sanitize_tool_args
 from dotenv import load_dotenv
 from langchain.mcp import MCPAdapter
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
-# Load values from the .env file (GOOGLE_API_KEY, DATABASE_URL, MCP_SERVER_URL)
+# Load values from the .env file (GOOGLE_API_KEY, DATABASE_URL, DIRECT_DATABASE_URL, MCP_SERVER_URL)
 load_dotenv()
 
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
+# Direct Postgres URL for one-time checkpointer.setup() DDL; falls back to DATABASE_URL
+DIRECT_DATABASE_URL = os.getenv("DIRECT_DATABASE_URL") or DATABASE_URL
 MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8000/mcp")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4")
+
+# Shared runtime pool for LangGraph checkpoints (goes through PgBouncer)
+_checkpointer_pool: AsyncConnectionPool | None = None
 
 # Tools that pause and wait for user Approve / Reject before writing to Postgres
 APPROVAL_REQUIRED_TOOLS = {"place_order", "cancel_order"}
@@ -62,20 +70,66 @@ SYSTEM_PROMPT = (
 
 # 1. State shared between nodes in the LangGraph graph
 class AgentState(TypedDict, total=False):
-    messages: Annotated[list, add_messages]
+    messages: Required[Annotated[list, add_messages]]
     reply_lang: str
 
 
-# 2. Helper to build a Postgres URL that langgraph-checkpoint-postgres understands
-def get_postgres_url() -> str:
-    if not DATABASE_URL:
+# 2. Helpers for Postgres URL & PgBouncer-safe LangGraph checkpointer pool
+def get_postgres_url(url: str | None = None) -> str:
+    raw_url = url or DATABASE_URL
+    if not raw_url:
         raise ValueError("DATABASE_URL is not set in .env")
-    # SQLAlchemy sometimes uses "postgresql+psycopg2://", so convert it to plain "postgresql://"
-    if DATABASE_URL.startswith("postgresql+psycopg2://"):
-        return DATABASE_URL.replace("postgresql+psycopg2://", "postgresql://", 1)
-    if DATABASE_URL.startswith("postgresql+psycopg://"):
-        return DATABASE_URL.replace("postgresql+psycopg://", "postgresql://", 1)
-    return DATABASE_URL
+    # psycopg 3 expects plain "postgresql://" instead of SQLAlchemy driver prefixes
+    if raw_url.startswith("postgresql+psycopg2://"):
+        return raw_url.replace("postgresql+psycopg2://", "postgresql://", 1)
+    if raw_url.startswith("postgresql+psycopg://"):
+        return raw_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    return raw_url
+
+
+async def setup_checkpointer() -> None:
+    """Run checkpointer.setup() once against DIRECT_DATABASE_URL (bypasses PgBouncer)."""
+    direct_url = get_postgres_url(DIRECT_DATABASE_URL)
+    async with AsyncConnectionPool(
+        conninfo=direct_url,
+        min_size=1,
+        max_size=1,
+        open=False,
+        kwargs={
+            "autocommit": True,
+            "row_factory": dict_row,
+        },
+    ) as setup_pool:
+        checkpointer = AsyncPostgresSaver(setup_pool)
+        await checkpointer.setup()
+
+
+async def get_checkpointer_pool() -> AsyncConnectionPool:
+    """Return the shared runtime checkpointer pool (PgBouncer-safe, max 3 conns/pod)."""
+    global _checkpointer_pool
+    if _checkpointer_pool is None:
+        _checkpointer_pool = AsyncConnectionPool(
+            conninfo=get_postgres_url(DATABASE_URL),
+            min_size=1,
+            max_size=3,
+            open=False,
+            kwargs={
+                "autocommit": True,
+                # In psycopg 3, prepare_threshold=None disables prepared statements (never use 0!)
+                "prepare_threshold": None,
+                "row_factory": dict_row,
+            },
+        )
+        await _checkpointer_pool.open()
+    return _checkpointer_pool
+
+
+async def close_checkpointer_pool() -> None:
+    """Cleanly close the shared checkpointer pool during app shutdown."""
+    global _checkpointer_pool
+    if _checkpointer_pool is not None:
+        await _checkpointer_pool.close()
+        _checkpointer_pool = None
 
 
 # 3. Helper to build the MCP config with the logged-in user's bearer token
@@ -325,21 +379,21 @@ async def run_agent(
 ) -> dict:
     """Send a user message to the LangGraph agent with Postgres checkpoints."""
     mcp_config = build_mcp_config(mcp_token)
-    config = {"configurable": {"thread_id": thread_id}}
+    config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
     reply_lang = resolve_reply_lang(user_message, preferred_lang)
 
-    async with AsyncPostgresSaver.from_conn_string(get_postgres_url()) as checkpointer:
-        await checkpointer.setup()
-        async with MCPAdapter(mcp_config) as adapter:
-            tools = await adapter.list_tools()
-            agent = build_agent_graph(tools, checkpointer=checkpointer)
-            result = await agent.ainvoke(
-                {
-                    "messages": [HumanMessage(content=user_message)],
-                    "reply_lang": reply_lang,
-                },
-                config=config,
-            )
+    pool = await get_checkpointer_pool()
+    checkpointer = AsyncPostgresSaver(pool)
+    async with MCPAdapter(mcp_config) as adapter:
+        tools = await adapter.list_tools()
+        agent = build_agent_graph(tools, checkpointer=checkpointer)
+        result = await agent.ainvoke(
+            {
+                "messages": [HumanMessage(content=user_message)],
+                "reply_lang": reply_lang,
+            },
+            config=config,
+        )
 
     return format_agent_result(thread_id, result)
 
@@ -352,17 +406,17 @@ async def resume_agent(
 ) -> dict:
     """Resume a paused LangGraph checkpoint stored in Postgres."""
     mcp_config = build_mcp_config(mcp_token)
-    config = {"configurable": {"thread_id": thread_id}}
+    config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
 
-    async with AsyncPostgresSaver.from_conn_string(get_postgres_url()) as checkpointer:
-        await checkpointer.setup()
-        async with MCPAdapter(mcp_config) as adapter:
-            tools = await adapter.list_tools()
-            agent = build_agent_graph(tools, checkpointer=checkpointer)
-            result = await agent.ainvoke(
-                Command(resume={"approved": approved}),
-                config=config,
-            )
+    pool = await get_checkpointer_pool()
+    checkpointer = AsyncPostgresSaver(pool)
+    async with MCPAdapter(mcp_config) as adapter:
+        tools = await adapter.list_tools()
+        agent = build_agent_graph(tools, checkpointer=checkpointer)
+        result = await agent.ainvoke(
+            Command(resume={"approved": approved}),
+            config=config,
+        )
 
     return format_agent_result(thread_id, result)
 
@@ -376,67 +430,67 @@ async def stream_agent(
 ):
     """Yield simple event dicts so FastAPI can stream them over SSE."""
     mcp_config = build_mcp_config(mcp_token)
-    config = {"configurable": {"thread_id": thread_id}}
+    config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
     reply_lang = resolve_reply_lang(user_message, preferred_lang)
 
     yield {"event": "meta", "data": {"thread_id": thread_id}}
 
     full_reply_parts: list[str] = []
 
-    async with AsyncPostgresSaver.from_conn_string(get_postgres_url()) as checkpointer:
-        await checkpointer.setup()
-        async with MCPAdapter(mcp_config) as adapter:
-            tools = await adapter.list_tools()
-            agent = build_agent_graph(tools, checkpointer=checkpointer)
+    pool = await get_checkpointer_pool()
+    checkpointer = AsyncPostgresSaver(pool)
+    async with MCPAdapter(mcp_config) as adapter:
+        tools = await adapter.list_tools()
+        agent = build_agent_graph(tools, checkpointer=checkpointer)
 
-            async for event in agent.astream_events(
-                {
-                    "messages": [HumanMessage(content=user_message)],
-                    "reply_lang": reply_lang,
-                },
-                config=config,
-                version="v2",
-            ):
-                kind = event.get("event")
+        async for event in agent.astream_events(
+            {
+                "messages": [HumanMessage(content=user_message)],
+                "reply_lang": reply_lang,
+            },
+            config=config,
+            version="v2",
+        ):
+            kind = event.get("event")
 
-                # Stream assistant text chunks as Gemini writes them
-                if kind == "on_chat_model_stream":
-                    chunk = event.get("data", {}).get("chunk")
-                    content = getattr(chunk, "content", "")
-                    if isinstance(content, str) and content:
-                        safe_chunk = clean_output_text(content, SYSTEM_PROMPT)
-                        full_reply_parts.append(safe_chunk)
-                        yield {"event": "token", "data": {"text": safe_chunk}}
+            # Stream assistant text chunks as Gemini writes them
+            if kind == "on_chat_model_stream":
+                chunk = event.get("data", {}).get("chunk")
+                content = getattr(chunk, "content", "")
+                if isinstance(content, str) and content:
+                    safe_chunk = clean_output_text(content, SYSTEM_PROMPT)
+                    full_reply_parts.append(safe_chunk)
+                    yield {"event": "token", "data": {"text": safe_chunk}}
 
-                # Tool started / finished status pills for the React UI
-                elif kind == "on_tool_start":
-                    yield {
-                        "event": "tool_start",
-                        "data": {"tool": event.get("name", "tool")},
-                    }
-                elif kind == "on_tool_end":
-                    output = str(event.get("data", {}).get("output", ""))
-                    is_error = '"ok": false' in output.lower()
-                    yield {
-                        "event": "tool_end",
-                        "data": {"tool": event.get("name", "tool"), "ok": not is_error},
-                    }
+            # Tool started / finished status pills for the React UI
+            elif kind == "on_tool_start":
+                yield {
+                    "event": "tool_start",
+                    "data": {"tool": event.get("name", "tool")},
+                }
+            elif kind == "on_tool_end":
+                output = str(event.get("data", {}).get("output", ""))
+                is_error = '"ok": false' in output.lower()
+                yield {
+                    "event": "tool_end",
+                    "data": {"tool": event.get("name", "tool"), "ok": not is_error},
+                }
 
-            # Check if the graph paused at a HITL interrupt()
-            state = await agent.aget_state(config)
-            tasks = getattr(state, "tasks", ()) or ()
-            for task in tasks:
-                task_interrupts = getattr(task, "interrupts", ()) or ()
-                if task_interrupts:
-                    confirmation = task_interrupts[0].value
-                    yield {
-                        "event": "approval_required",
-                        "data": {
-                            "thread_id": thread_id,
-                            "confirmation": confirmation,
-                        },
-                    }
-                    return
+        # Check if the graph paused at a HITL interrupt()
+        state = await agent.aget_state(config)
+        tasks = getattr(state, "tasks", ()) or ()
+        for task in tasks:
+            task_interrupts = getattr(task, "interrupts", ()) or ()
+            if task_interrupts:
+                confirmation = task_interrupts[0].value
+                yield {
+                    "event": "approval_required",
+                    "data": {
+                        "thread_id": thread_id,
+                        "confirmation": confirmation,
+                    },
+                }
+                return
 
     final_reply = clean_output_text("".join(full_reply_parts), SYSTEM_PROMPT)
     yield {

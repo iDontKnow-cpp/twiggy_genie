@@ -3,16 +3,29 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app import models  
-from app.database import Base, engine
-from backend.mcp_server import server
+from app import models
+from app.agent import close_checkpointer_pool, setup_checkpointer
+from app.database import Base, DATABASE_URL, engine, get_direct_engine, is_postgres_url
+from backend import mcp_server
 from routes import auth, cart, chat, orders, restaurants
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
+    # Run DDL (create_all) and checkpointer.setup() directly against Postgres,
+    # bypassing PgBouncer transaction pooling.
+    direct_engine = get_direct_engine()
+    try:
+        Base.metadata.create_all(bind=direct_engine)
+    finally:
+        direct_engine.dispose()
+
+    if is_postgres_url(DATABASE_URL):
+        await setup_checkpointer()
+
     yield
+
+    await close_checkpointer_pool()
     engine.dispose()
 
 
@@ -37,7 +50,7 @@ app.include_router(restaurants.router)
 app.include_router(cart.router)
 app.include_router(orders.router)
 app.include_router(chat.router)
-app.include_router(server.router)
+app.include_router(mcp_server.server.router)
 
 
 @app.get("/health")
