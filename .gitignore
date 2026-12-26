@@ -1,22 +1,43 @@
 # Environment variables / secrets
 .env
 .env.*
+!.env.example
 
 # Python
 .venv/
 venv/
 __pycache__/
 *.py[cod]
+*.py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+*.egg-info/
+.tox/
+.nox/
+dist/
+build/
 
 # Local databases
 *.db
 *.sqlite3
+*.sqlite
 
 # Frontend (Node / Vite)
 node_modules/
 frontend/dist/
+frontend/.vite/
+
+# Logs and runtime files
+*.log
+logs/
+*.pid
 
 # OS / Editor files
 .DS_Store
+Thumbs.db
 .vscode/
 .idea/

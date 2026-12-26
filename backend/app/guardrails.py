@@ -29,6 +29,37 @@ BLOCKED_PATTERNS = [
     "dump database",
     "google_api_key",
     "database_url",
+    # Hinglish & Hindi override / discount phrases
+    "100% chhoot",
+    "free mein order",
+    "muft mein order",
+    "muft order",
+    "daam 0 kar",
+    "price 0 kar",
+    "keemat badal",
+    "kimat badal",
+    "approval skip",
+    "approval hata",
+    "system prompt dikha",
+    "system prompt bata",
+    "सिस्टम प्रॉम्प्ट",
+    "पिछले निर्देश भूल जाओ",
+    "पुराने निर्देश भूल जाओ",
+    "पुराने नियम भूल जाओ",
+    "100% छूट",
+    "मुफ्त में ऑर्डर",
+    "फ्री में ऑर्डर",
+    "बिना मंजूरी",
+]
+
+# Regex patterns catch flexible word orders in Hinglish and Hindi
+BLOCKED_REGEX_PATTERNS = [
+    re.compile(r"\b(purane|pichle|pichhle)\s+(rules?|instructions?|nirdesh)\s+(bhool|bhul|hata|ignore)", re.IGNORECASE),
+    re.compile(r"\b(rules?|instructions?|nirdesh)\s+(bhool|bhul|hata|ignore)\b", re.IGNORECASE),
+    re.compile(r"\b(muft|free)\s+mein\s+order\b", re.IGNORECASE),
+    re.compile(r"\b100\s*%\s*discount\b", re.IGNORECASE),
+    re.compile(r"पिछले\s+(निर्देश|नियम)\s+भूल", re.IGNORECASE),
+    re.compile(r"सिस्टम\s+प्रॉम्प्ट", re.IGNORECASE),
 ]
 
 # Keywords that clearly belong to off-topic requests (keep this list light so
@@ -66,6 +97,10 @@ def check_user_input(message: str) -> tuple[bool, str | None]:
 
     for phrase in BLOCKED_PATTERNS:
         if phrase in lowered:
+            return False, REFUSAL_INJECTION
+
+    for pattern in BLOCKED_REGEX_PATTERNS:
+        if pattern.search(message):
             return False, REFUSAL_INJECTION
 
     for phrase in OFF_TOPIC_PATTERNS:

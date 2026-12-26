@@ -1,4 +1,5 @@
 import json
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -17,6 +18,10 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     mcp_token: str = Field(..., min_length=1, description="User's MCP bearer token")
     thread_id: str | None = Field(default=None, description="Optional existing thread ID")
+    preferred_lang: Literal["auto", "en", "hi", "hinglish"] = Field(
+        default="auto",
+        description="Preferred reply language mode (auto, en, hi, or hinglish)",
+    )
 
 
 class ApprovalRequest(BaseModel):
@@ -64,6 +69,7 @@ async def chat(
         user_message=payload.message,
         mcp_token=payload.mcp_token,
         thread_id=thread_id,
+        preferred_lang=payload.preferred_lang,
     )
 
 
@@ -101,6 +107,7 @@ async def chat_stream(
                 user_message=payload.message,
                 mcp_token=payload.mcp_token,
                 thread_id=thread_id,
+                preferred_lang=payload.preferred_lang,
             ):
                 yield format_sse(item["event"], item["data"])
         except Exception as error:

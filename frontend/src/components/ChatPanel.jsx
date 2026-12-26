@@ -1,7 +1,14 @@
 import React, { useState } from "react";
 import { sendChatApproval, streamChatMessage } from "../api.js";
+import { useSpeechOutput } from "../hooks/useSpeechOutput.js";
+import { useVoiceInput } from "../hooks/useVoiceInput.js";
 
 const CART_MUTATING_TOOLS = new Set(["add_to_cart", "remove_from_cart", "place_order"]);
+const DEVANAGARI_RE = /[\u0900-\u097F]/;
+
+function hasDevanagari(text) {
+  return DEVANAGARI_RE.test(text || "");
+}
 
 export default function ChatPanel({
   cart,
@@ -21,6 +28,40 @@ export default function ChatPanel({
   const [error, setError] = useState("");
   const [lastFailedPrompt, setLastFailedPrompt] = useState("");
 
+  // Voice input / output state (English, Hinglish, and Hindi)
+  const [voiceLang, setVoiceLang] = useState("en-IN");
+  const [usedHindiSpeech, setUsedHindiSpeech] = useState(false);
+  const [ttsEnabled, setTtsEnabled] = useState(false);
+
+  const {
+    isSupported: sttSupported,
+    isListening,
+    interimTranscript,
+    error: voiceError,
+    toggleListening,
+    clearError: clearVoiceError,
+  } = useVoiceInput({
+    lang: voiceLang,
+    onTranscript: (spokenText, sessionLang) => {
+      // Populate the input box only — never auto-send or auto-execute actions
+      setInput((prev) => {
+        const trimmedPrev = prev.trim();
+        return trimmedPrev ? `${trimmedPrev} ${spokenText}` : spokenText;
+      });
+      if (sessionLang === "hi-IN") {
+        setUsedHindiSpeech(true);
+      }
+    },
+  });
+
+  const {
+    isSupported: ttsSupported,
+    isSpeaking,
+    hasHindiVoice,
+    speak,
+    stop: stopSpeaking,
+  } = useSpeechOutput();
+
   async function sendPrompt(promptText) {
     if (!promptText.trim()) return;
     if (!mcpToken.trim()) {
@@ -28,10 +69,17 @@ export default function ChatPanel({
       return;
     }
 
+    // Save this turn's Hindi speech flag before resetting it for the next turn
+    const autoSpeakHindi = usedHindiSpeech;
+    const messageHasHindi = hasDevanagari(promptText);
+    const preferredLang = autoSpeakHindi || messageHasHindi ? "hi" : "auto";
+    setUsedHindiSpeech(false);
+
     setError("");
     setLastFailedPrompt("");
     setToolStatuses([]);
     setLoading(true);
+    clearVoiceError();
 
     // Add the user message and an empty assistant bubble that fills as tokens arrive
     setMessages((prev) => [
@@ -40,57 +88,82 @@ export default function ChatPanel({
       { role: "assistant", text: "" },
     ]);
 
+    let streamedText = "";
+    let doneReply = "";
+    let hadError = false;
+    let pausedForApproval = false;
+
     try {
-      await streamChatMessage(promptText, mcpToken.trim(), threadId, (event, data) => {
-        if (event === "meta") {
-          setThreadId(data.thread_id);
-        } else if (event === "token") {
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last && last.role === "assistant") {
-              copy[copy.length - 1] = { ...last, text: last.text + data.text };
+      await streamChatMessage(
+        promptText,
+        mcpToken.trim(),
+        threadId,
+        (event, data) => {
+          if (event === "meta") {
+            setThreadId(data.thread_id);
+          } else if (event === "token") {
+            streamedText += data.text || "";
+            setMessages((prev) => {
+              const copy = [...prev];
+              const last = copy[copy.length - 1];
+              if (last && last.role === "assistant") {
+                copy[copy.length - 1] = { ...last, text: last.text + data.text };
+              }
+              return copy;
+            });
+          } else if (event === "tool_start") {
+            setToolStatuses((prev) => [...prev, { tool: data.tool, state: "running" }]);
+          } else if (event === "tool_end") {
+            setToolStatuses((prev) =>
+              prev.map((item) =>
+                item.tool === data.tool && item.state === "running"
+                  ? { ...item, state: data.ok ? "done" : "error" }
+                  : item
+              )
+            );
+            // Keep the live cart view in sync automatically
+            if (CART_MUTATING_TOOLS.has(data.tool) && onRefreshCart) {
+              onRefreshCart();
             }
-            return copy;
-          });
-        } else if (event === "tool_start") {
-          setToolStatuses((prev) => [...prev, { tool: data.tool, state: "running" }]);
-        } else if (event === "tool_end") {
-          setToolStatuses((prev) =>
-            prev.map((item) =>
-              item.tool === data.tool && item.state === "running"
-                ? { ...item, state: data.ok ? "done" : "error" }
-                : item
-            )
-          );
-          // Keep the live cart view in sync automatically
-          if (CART_MUTATING_TOOLS.has(data.tool) && onRefreshCart) {
-            onRefreshCart();
+          } else if (event === "approval_required") {
+            pausedForApproval = true;
+            setPendingApproval(data.confirmation);
+            // Remove empty assistant placeholder while waiting for Approve / Reject
+            setMessages((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.role === "assistant" && !last.text) {
+                return prev.slice(0, -1);
+              }
+              return prev;
+            });
+          } else if (event === "done") {
+            doneReply = data.reply || "";
+            setMessages((prev) => {
+              const copy = [...prev];
+              const last = copy[copy.length - 1];
+              if (last && last.role === "assistant" && !last.text && data.reply) {
+                copy[copy.length - 1] = { ...last, text: data.reply };
+              }
+              return copy;
+            });
+          } else if (event === "error") {
+            hadError = true;
+            setError(data.message || "Something went wrong while streaming.");
+            setLastFailedPrompt(promptText);
           }
-        } else if (event === "approval_required") {
-          setPendingApproval(data.confirmation);
-          // Remove empty assistant placeholder while waiting for Approve / Reject
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            if (last && last.role === "assistant" && !last.text) {
-              return prev.slice(0, -1);
-            }
-            return prev;
-          });
-        } else if (event === "done") {
-          setMessages((prev) => {
-            const copy = [...prev];
-            const last = copy[copy.length - 1];
-            if (last && last.role === "assistant" && !last.text && data.reply) {
-              copy[copy.length - 1] = { ...last, text: data.reply };
-            }
-            return copy;
-          });
-        } else if (event === "error") {
-          setError(data.message || "Something went wrong while streaming.");
-          setLastFailedPrompt(promptText);
+        },
+        preferredLang
+      );
+
+      // Speak ONLY after the SSE stream finishes with the complete reply text
+      const finalReplyText = (streamedText || doneReply).trim();
+      if (!hadError && !pausedForApproval && finalReplyText && ttsSupported) {
+        if (autoSpeakHindi || (ttsEnabled && hasDevanagari(finalReplyText))) {
+          speak(finalReplyText, "hi-IN");
+        } else if (ttsEnabled) {
+          speak(finalReplyText, "en-IN");
         }
-      });
+      }
     } catch (err) {
       setError(err.message);
       setLastFailedPrompt(promptText);
@@ -105,6 +178,14 @@ export default function ChatPanel({
     if (!text) return;
     setInput("");
     sendPrompt(text);
+  }
+
+  function handleInputChange(e) {
+    const value = e.target.value;
+    setInput(value);
+    if (!value.trim()) {
+      setUsedHindiSpeech(false);
+    }
   }
 
   async function handleDecision(approved) {
@@ -123,6 +204,10 @@ export default function ChatPanel({
         },
         ...(data.reply ? [{ role: "assistant", text: data.reply }] : []),
       ]);
+      if (data.reply && ttsSupported && ttsEnabled) {
+        const replyLang = hasDevanagari(data.reply) ? "hi-IN" : "en-IN";
+        speak(data.reply, replyLang);
+      }
       if (approved && onOrderChanged) {
         onOrderChanged();
       }
@@ -133,25 +218,64 @@ export default function ChatPanel({
     }
   }
 
+  function getInputPlaceholder() {
+    if (pendingApproval) {
+      return "Click Approve or Reject above first...";
+    }
+    if (isListening) {
+      return voiceLang === "hi-IN" ? "सुन रहे हैं..." : "Listening...";
+    }
+    return "Type in English, Hinglish, or Hindi...";
+  }
+
   return (
     <div className="split-layout">
       {/* Left column: Streaming Chat */}
       <section className="panel chat-column">
         <div className="panel-header">
           <h2>Twiggy Genie Chat</h2>
-          <button
-            className="btn-secondary btn-small"
-            onClick={() => {
-              setThreadId(null);
-              setMessages([]);
-              setToolStatuses([]);
-              setPendingApproval(null);
-              setError("");
-              setLastFailedPrompt("");
-            }}
-          >
-            New Chat
-          </button>
+          <div className="header-controls">
+            {ttsSupported && (
+              <button
+                type="button"
+                className={ttsEnabled ? "btn-small tts-on" : "btn-secondary btn-small"}
+                onClick={() => {
+                  if (ttsEnabled) {
+                    stopSpeaking();
+                  }
+                  setTtsEnabled((prev) => !prev);
+                }}
+              >
+                {ttsEnabled ? "TTS On" : "TTS Off"}
+              </button>
+            )}
+            {isSpeaking && (
+              <button
+                type="button"
+                className="btn-danger btn-small"
+                onClick={stopSpeaking}
+              >
+                Stop Audio
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary btn-small"
+              onClick={() => {
+                stopSpeaking();
+                setThreadId(null);
+                setMessages([]);
+                setToolStatuses([]);
+                setPendingApproval(null);
+                setUsedHindiSpeech(false);
+                setError("");
+                setLastFailedPrompt("");
+                clearVoiceError();
+              }}
+            >
+              New Chat
+            </button>
+          </div>
         </div>
 
         <label className="address-box" style={{ marginBottom: "12px" }}>
@@ -164,16 +288,39 @@ export default function ChatPanel({
           />
         </label>
 
+        {/* Non-blocking warning if Hindi TTS voice pack is missing */}
+        {ttsSupported && voiceLang === "hi-IN" && !hasHindiVoice && (
+          <div className="voice-warning" role="note">
+            This browser/OS does not have a Hindi voice pack installed, so Hindi replies
+            will appear as text.
+          </div>
+        )}
+
         <div className="chat-log">
           {messages.length === 0 ? (
             <p className="muted small">
-              Try: &quot;Find South Indian restaurants&quot;, &quot;Show my cart&quot;, or
-              &quot;Place my order&quot;.
+              Try: &quot;Find South Indian restaurants&quot;, &quot;bhai 250 ke andar veg
+              dish batao&quot;, or &quot;मेरा कार्ट दिखाओ&quot;.
             </p>
           ) : (
             messages.map((m, idx) => (
               <div key={idx} className={`chat-bubble chat-${m.role}`}>
-                {m.text || (loading && m.role === "assistant" ? "..." : "")}
+                <div className="chat-bubble-text">
+                  {m.text || (loading && m.role === "assistant" ? "..." : "")}
+                </div>
+                {m.role === "assistant" && m.text && ttsSupported && (
+                  <button
+                    type="button"
+                    className="btn-replay"
+                    aria-label="Play message audio"
+                    title="Replay audio"
+                    onClick={() =>
+                      speak(m.text, hasDevanagari(m.text) ? "hi-IN" : "en-IN")
+                    }
+                  >
+                    🔊
+                  </button>
+                )}
               </div>
             ))
           )}
@@ -241,6 +388,29 @@ export default function ChatPanel({
           </div>
         )}
 
+        {/* Live interim transcript preview while recording */}
+        {isListening && (
+          <div className="voice-interim" aria-live="polite">
+            {voiceLang === "hi-IN" ? "सुन रहे हैं…" : "Hearing:"}
+            {interimTranscript ? ` "${interimTranscript}"` : ""}
+          </div>
+        )}
+
+        {/* Inline voice error message */}
+        {voiceError && (
+          <div className="voice-error" role="alert">
+            <span>{voiceError}</span>
+            <button
+              type="button"
+              className="btn-text"
+              aria-label="Dismiss voice error"
+              onClick={clearVoiceError}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* Error + Retry state */}
         {error && (
           <div className="banner error" style={{ marginTop: "10px" }}>
@@ -258,17 +428,47 @@ export default function ChatPanel({
           </div>
         )}
 
-        <form className="search-bar" onSubmit={handleSubmit} style={{ marginTop: "12px" }}>
+        {/* Input row with EN/हिंदी toggle and Mic button */}
+        <form className="search-bar chat-input-row" onSubmit={handleSubmit}>
+          {sttSupported && (
+            <div className="voice-controls">
+              <div className="lang-toggle" role="group" aria-label="Voice language">
+                <button
+                  type="button"
+                  className={voiceLang === "en-IN" ? "lang-btn active" : "lang-btn"}
+                  onClick={() => setVoiceLang("en-IN")}
+                  disabled={loading}
+                >
+                  EN
+                </button>
+                <button
+                  type="button"
+                  className={voiceLang === "hi-IN" ? "lang-btn active" : "lang-btn"}
+                  onClick={() => setVoiceLang("hi-IN")}
+                  disabled={loading}
+                >
+                  हिंदी
+                </button>
+              </div>
+              <button
+                type="button"
+                className={
+                  isListening ? "btn-mic listening animate-pulse" : "btn-mic"
+                }
+                aria-label={isListening ? "Stop voice input" : "Start voice input"}
+                disabled={loading || Boolean(pendingApproval)}
+                onClick={toggleListening}
+              >
+                {isListening ? "Stop" : "🎤"}
+              </button>
+            </div>
+          )}
           <input
             type="text"
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={handleInputChange}
             disabled={loading || Boolean(pendingApproval)}
-            placeholder={
-              pendingApproval
-                ? "Click Approve or Reject above first..."
-                : "Ask Twiggy Genie..."
-            }
+            placeholder={getInputPlaceholder()}
           />
           <button
             type="submit"

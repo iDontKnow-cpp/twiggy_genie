@@ -142,13 +142,19 @@ export function cancelOrder(orderId) {
 
 // ---------- AI Chat (with HITL Approval) ----------
 
-export function sendChatMessage(message, mcpToken, threadId = null) {
+export function sendChatMessage(
+  message,
+  mcpToken,
+  threadId = null,
+  preferredLang = "auto"
+) {
   return request("/api/chat", {
     method: "POST",
     body: JSON.stringify({
       message,
       mcp_token: mcpToken,
       thread_id: threadId,
+      preferred_lang: preferredLang,
     }),
   });
 }
@@ -165,7 +171,13 @@ export function sendChatApproval(threadId, approved, mcpToken) {
 }
 
 // Stream SSE events using fetch() so we can send the Authorization Bearer header.
-export async function streamChatMessage(message, mcpToken, threadId, onEvent) {
+export async function streamChatMessage(
+  message,
+  mcpToken,
+  threadId,
+  onEvent,
+  preferredLang = "auto"
+) {
   const token = getSavedToken();
   const headers = { "Content-Type": "application/json" };
   if (token) {
@@ -179,6 +191,7 @@ export async function streamChatMessage(message, mcpToken, threadId, onEvent) {
       message,
       mcp_token: mcpToken,
       thread_id: threadId,
+      preferred_lang: preferredLang,
     }),
   });
 

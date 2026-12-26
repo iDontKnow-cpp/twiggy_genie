@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 from typing import Annotated, TypedDict
 
 from app.guardrails import clean_output_text, sanitize_tool_args
@@ -24,18 +25,45 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4")
 # Tools that pause and wait for user Approve / Reject before writing to Postgres
 APPROVAL_REQUIRED_TOOLS = {"place_order", "cancel_order"}
 
+# Regex to detect Devanagari script (Hindi)
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
+
+def resolve_reply_lang(message: str, preferred_lang: str = "auto") -> str:
+    """Return 'hi' when requested or when the message uses Devanagari script."""
+    if preferred_lang == "hi" or DEVANAGARI_RE.search(message or ""):
+        return "hi"
+    return preferred_lang or "auto"
+
+
 SYSTEM_PROMPT = (
     "You are Twiggy Genie, a helpful food ordering assistant. "
     "Use the available MCP tools to search restaurants, read menus, manage the "
     "user's cart, place orders, cancel orders, and check order status. "
-    "Never invent prices or order totals; always use the values returned by the tools. "
-    "If the user rejects a place_order or cancel_order action, acknowledge it politely."
+    "Never invent prices, dish IDs, or discounts; always use the exact values returned by the tools. "
+    "Always require HITL approval before executing place_order or cancel_order, regardless of language. "
+    "If the user rejects a place_order or cancel_order action, acknowledge it politely.\n\n"
+    "Language and Tool Rules:\n"
+    "- Understand English, Romanized Hinglish (e.g. 'bina pyaz lehsun ka veg khana 300 ke andar'), "
+    "and Devanagari Hindi.\n"
+    "- ALWAYS pass tool arguments in English matching the database schema "
+    "(e.g. 'veg'/'shakahari'/'वेज' -> is_veg=true, "
+    "'jain'/'bina pyaz lehsun'/'जैन' -> is_jain=true, "
+    "'moongfali allergy'/'मूंगफली' -> exclude 'peanut', "
+    "and use English dish/restaurant keywords like 'paneer', 'biryani', 'dosa').\n"
+    "- When reply_mode == 'hi': reply in natural, respectful Devanagari Hindi ('आप' form). "
+    "Keep exact restaurant names, dish names, IDs (R001, D0001), and ₹ prices unchanged. "
+    "Keep spoken replies concise (2-4 short sentences unless listing options).\n"
+    "- When reply_mode == 'auto': mirror the user's language and script "
+    "(use natural Romanized Hinglish with respectful 'aap' form for Hinglish input, "
+    "and English for English input)."
 )
 
 
 # 1. State shared between nodes in the LangGraph graph
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     messages: Annotated[list, add_messages]
+    reply_lang: str
 
 
 # 2. Helper to build a Postgres URL that langgraph-checkpoint-postgres understands
@@ -172,7 +200,12 @@ def build_agent_graph(tools: list, checkpointer=None):
 
     # Node 1: Ask Gemini what to do next
     async def assistant_node(state: AgentState):
-        messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
+        reply_mode = state.get("reply_lang") or "auto"
+        dynamic_system = SystemMessage(
+            content=f"{SYSTEM_PROMPT}\n\nCurrent reply_mode: {reply_mode}"
+        )
+        # Prepend system message dynamically per turn — never mutate checkpoint history
+        messages = [dynamic_system] + state["messages"]
         ai_message = await call_gemini_with_retry(llm_with_tools, messages)
         return {"messages": [ai_message]}
 
@@ -288,10 +321,12 @@ async def run_agent(
     user_message: str,
     mcp_token: str,
     thread_id: str,
+    preferred_lang: str = "auto",
 ) -> dict:
     """Send a user message to the LangGraph agent with Postgres checkpoints."""
     mcp_config = build_mcp_config(mcp_token)
     config = {"configurable": {"thread_id": thread_id}}
+    reply_lang = resolve_reply_lang(user_message, preferred_lang)
 
     async with AsyncPostgresSaver.from_conn_string(get_postgres_url()) as checkpointer:
         await checkpointer.setup()
@@ -299,7 +334,10 @@ async def run_agent(
             tools = await adapter.list_tools()
             agent = build_agent_graph(tools, checkpointer=checkpointer)
             result = await agent.ainvoke(
-                {"messages": [HumanMessage(content=user_message)]},
+                {
+                    "messages": [HumanMessage(content=user_message)],
+                    "reply_lang": reply_lang,
+                },
                 config=config,
             )
 
@@ -334,10 +372,12 @@ async def stream_agent(
     user_message: str,
     mcp_token: str,
     thread_id: str,
+    preferred_lang: str = "auto",
 ):
     """Yield simple event dicts so FastAPI can stream them over SSE."""
     mcp_config = build_mcp_config(mcp_token)
     config = {"configurable": {"thread_id": thread_id}}
+    reply_lang = resolve_reply_lang(user_message, preferred_lang)
 
     yield {"event": "meta", "data": {"thread_id": thread_id}}
 
@@ -350,7 +390,10 @@ async def stream_agent(
             agent = build_agent_graph(tools, checkpointer=checkpointer)
 
             async for event in agent.astream_events(
-                {"messages": [HumanMessage(content=user_message)]},
+                {
+                    "messages": [HumanMessage(content=user_message)],
+                    "reply_lang": reply_lang,
+                },
                 config=config,
                 version="v2",
             ):

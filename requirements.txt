@@ -1,12 +1,16 @@
+# Web API
 fastapi
 uvicorn[standard]
 pydantic
+
+# Database
 SQLAlchemy
 python-dotenv
 psycopg2-binary
-langgraph
-google-genai
+psycopg[binary,pool]
+
+# Agent and LLM
 langchain[mcp]
 langchain-google-genai
+langgraph
 langgraph-checkpoint-postgres
-psycopg[binary,pool]
