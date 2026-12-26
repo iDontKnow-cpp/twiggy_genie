@@ -1,4 +1,4 @@
-### Eval Summary (offline mode — 30 prompts)
+# Eval Summary (offline mode — 30 prompts)
 
 - **Task success:** 30/30 (100.0%)
 - **Constraint violations:** 0

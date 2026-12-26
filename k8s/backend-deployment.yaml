@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: twiggy-backend
+  namespace: email-scheduler
+  labels:
+    app: twiggy-backend
+    app.kubernetes.io/part-of: twiggy-genie
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: twiggy-backend
+  template:
+    metadata:
+      labels:
+        app: twiggy-backend
+        app.kubernetes.io/part-of: twiggy-genie
+    spec:
+      containers:
+        - name: backend
+          image: twiggy-genie-backend:latest
+          ports:
+            - containerPort: 8000
+          env:
+            # Runtime API queries & LangGraph checkpointer reads/writes -> PgBouncer
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: twiggy-secrets
+                  key: DATABASE_URL
+            # Startup DDL (create_all), seed.py, migrations, checkpointer.setup() -> direct Postgres
+            - name: DIRECT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: twiggy-secrets
+                  key: DIRECT_DATABASE_URL
+            - name: GOOGLE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: twiggy-secrets
+                  key: GOOGLE_API_KEY
+            - name: MCP_SERVER_URL
+              value: "http://127.0.0.1:8000/mcp"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: twiggy-backend-svc
+  namespace: email-scheduler
+  labels:
+    app: twiggy-backend
+    app.kubernetes.io/part-of: twiggy-genie
+spec:
+  selector:
+    app: twiggy-backend
+  ports:
+    - port: 8000
+      targetPort: 8000
