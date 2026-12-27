@@ -2,13 +2,13 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import or_
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.auth import get_mcp_user
 from app.database import get_db
 from app.delivery import normalize_city
-from app.models import Dish, Order, Restaurant, User
+from app.models import CartItem, Dish, Order, Restaurant, User
 from app.services import (
     add_dish_to_cart,
     build_cart_out,
@@ -44,6 +44,24 @@ TOOLS = [
                 "restaurant_id": {"type": "string", "description": "Restaurant ID, e.g. R001"},
             },
             "required": ["restaurant_id"],
+        },
+    },
+    {
+        "name": "find_jain_dish_from_pure_veg_restaurant",
+        "description": (
+            "Find and add one available Jain-friendly vegetarian dish from an open "
+            "restaurant whose available menu contains only vegetarian dishes. "
+            "The authenticated user's cart and server-side dish price are enforced."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "description": "Delivery city to restrict the search to",
+                },
+            },
+            "required": ["city"],
         },
     },
     {
@@ -199,6 +217,63 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
             }
             for d in dishes
         ]
+
+    if name == "find_jain_dish_from_pure_veg_restaurant":
+        city = normalize_city(str(args.get("city", "")))
+        non_veg_available_dish = (
+            select(Dish.dish_id)
+            .where(
+                Dish.restaurant_id == Restaurant.restaurant_id,
+                Dish.is_available.is_(True),
+                func.lower(Dish.veg_type) != "veg",
+            )
+            .correlate(Restaurant)
+            .exists()
+        )
+        candidate = (
+            db.query(Dish, Restaurant)
+            .join(Restaurant, Restaurant.restaurant_id == Dish.restaurant_id)
+            .filter(
+                Restaurant.city == city,
+                Restaurant.is_open.is_(True),
+                Dish.is_available.is_(True),
+                func.lower(Dish.veg_type) == "veg",
+                Dish.jain_friendly.is_(True),
+                ~non_veg_available_dish,
+            )
+            .order_by(Restaurant.rating.desc(), Dish.rating.desc(), Dish.name.asc())
+            .first()
+        )
+        if candidate is None:
+            return {
+                "code": "NO_MATCHING_JAIN_DISH",
+                "city": city,
+            }
+
+        dish, restaurant = candidate
+        existing_restaurant_id = (
+            db.query(Dish.restaurant_id)
+            .join(CartItem, CartItem.dish_id == Dish.dish_id)
+            .filter(CartItem.user_id == current_user.id)
+            .first()
+        )
+        if (
+            existing_restaurant_id
+            and existing_restaurant_id[0] != restaurant.restaurant_id
+        ):
+            return {
+                "code": "CART_RESTAURANT_CONFLICT",
+                "city": city,
+            }
+
+        cart = add_dish_to_cart(current_user.id, dish.dish_id, 1, db)
+        return {
+            "ok": True,
+            "dish_name": dish.name,
+            "restaurant_name": restaurant.name,
+            "city": restaurant.city,
+            "total_amount": cart.total_amount,
+        }
 
     if name == "get_cart":
         return build_cart_out(current_user.id, db).model_dump(mode="json")
