@@ -27,7 +27,7 @@ data:
         }
 
         location /mcp {
-            proxy_pass http://twiggy-backend-svc:8000;
+            proxy_pass http://twiggy-backend-svc:8001;
             proxy_http_version 1.1;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;

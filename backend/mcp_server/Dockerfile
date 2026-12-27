@@ -17,7 +17,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app/backend
 
 COPY --from=builder /install /usr/local
-COPY backend/ /app/backend/
+COPY backend/mcp_server/ /app/backend/mcp_server/
 
 EXPOSE 8001
 
