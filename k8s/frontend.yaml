@@ -63,7 +63,7 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: twiggy-genie-frontend:latest
+          image: ujjwalrajpurohit/twiggy-genie-frontend:v1
           ports:
             - name: http
               containerPort: 80

@@ -4,7 +4,7 @@ FROM python:3.11-slim AS builder
 
 WORKDIR /build
 
-COPY backend/mcp_server/requirements.txt .
+COPY requirements.txt . 
 RUN python -m pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 
@@ -18,6 +18,9 @@ WORKDIR /app/backend
 
 COPY --from=builder /install /usr/local
 COPY backend/mcp_server/ /app/backend/mcp_server/
+
+COPY --chown=app:app backend/mcp_server/ /app/backend/mcp_server/
+COPY --chown=app:app backend/app/ /app/backend/app/
 
 EXPOSE 8001
 

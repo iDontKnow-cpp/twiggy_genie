@@ -19,7 +19,7 @@ spec:
     spec:
       containers:
         - name: mcp-server
-          image: twiggy-genie-mcp:latest
+          image: ujjwalrajpurohit/twiggy-genie-mcp:v2
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
