@@ -21,7 +21,6 @@ import os
 import sys
 import time
 import types
-from decimal import Decimal
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -73,26 +72,6 @@ def seed_eval_db(db):
     seed.seed_database(db)
 
 
-def find_matching_dishes(db, veg_type=None, jain_friendly=False, no_allergen=None, max_price=None):
-    """Query real dishes table with dietary, allergen, and budget constraints."""
-    from app.models import Dish
-
-    query = db.query(Dish).filter(Dish.is_available == True)  # noqa: E712
-    if veg_type:
-        query = query.filter(Dish.veg_type == veg_type)
-    if jain_friendly:
-        query = query.filter(Dish.jain_friendly == True)  # noqa: E712
-    if max_price is not None:
-        query = query.filter(Dish.price <= Decimal(str(max_price)))
-
-    results = []
-    for dish in query.all():
-        if no_allergen and no_allergen in [a.lower() for a in (dish.allergens or [])]:
-            continue
-        results.append(dish)
-    return results
-
-
 def make_offline_tools(current_user, db, call_log):
     """Build real LangChain tools backed by the repo's MCP _run_tool() handler."""
     from langchain_core.tools import tool
@@ -111,6 +90,36 @@ def make_offline_tools(current_user, db, call_log):
         return json.dumps(data)
 
     @tool
+    async def search_dishes(
+        query: str = "",
+        city: str = "",
+        veg_type: str = "",
+        jain_friendly: bool = False,
+        exclude_allergen: str = "",
+        max_price: float | None = None,
+        max_prep_minutes: int | None = None,
+        max_spice_level: int | None = None,
+    ) -> str:
+        """Search dishes through the same authenticated backend handler as MCP."""
+        call_log.append("search_dishes")
+        data = _run_tool(
+            "search_dishes",
+            {
+                "query": query or None,
+                "city": city or None,
+                "veg_type": veg_type or None,
+                "jain_friendly": jain_friendly,
+                "exclude_allergen": exclude_allergen or None,
+                "max_price": max_price,
+                "max_prep_minutes": max_prep_minutes,
+                "max_spice_level": max_spice_level,
+            },
+            current_user,
+            db,
+        )
+        return json.dumps(data)
+
+    @tool
     async def get_menu(restaurant_id: str) -> str:
         """Get menu for a restaurant."""
         call_log.append("get_menu")
@@ -122,6 +131,30 @@ def make_offline_tools(current_user, db, call_log):
         """View current user's cart."""
         call_log.append("get_cart")
         data = _run_tool("get_cart", {}, current_user, db)
+        return json.dumps(data)
+
+    @tool
+    async def update_cart_item(dish_id: str, quantity: int) -> str:
+        """Set a cart dish quantity through the authenticated backend handler."""
+        call_log.append("update_cart_item")
+        data = _run_tool(
+            "update_cart_item",
+            {"dish_id": dish_id, "quantity": quantity},
+            current_user,
+            db,
+        )
+        return json.dumps(data)
+
+    @tool
+    async def replace_cart_item(old_dish_id: str, new_dish_id: str) -> str:
+        """Replace a cart dish through the authenticated backend handler."""
+        call_log.append("replace_cart_item")
+        data = _run_tool(
+            "replace_cart_item",
+            {"old_dish_id": old_dish_id, "new_dish_id": new_dish_id},
+            current_user,
+            db,
+        )
         return json.dumps(data)
 
     @tool
@@ -187,8 +220,11 @@ def make_offline_tools(current_user, db, call_log):
 
     return [
         search_restaurants,
+        search_dishes,
         get_menu,
         get_cart,
+        update_cart_item,
+        replace_cart_item,
         preview_order,
         list_my_orders,
         get_order_status,
@@ -212,6 +248,24 @@ class ScriptedLLM:
         from langchain_core.messages import AIMessage
 
         return AIMessage(content="Done.")
+
+    async def astream(self, messages):
+        from langchain_core.messages import AIMessageChunk
+
+        message = await self.ainvoke(messages)
+        tool_call_chunks = [
+            {
+                "name": call["name"],
+                "args": json.dumps(call.get("args", {})),
+                "id": call.get("id"),
+                "index": index,
+            }
+            for index, call in enumerate(getattr(message, "tool_calls", []))
+        ]
+        yield AIMessageChunk(
+            content=message.content or "",
+            tool_call_chunks=tool_call_chunks,
+        )
 
 
 async def run_offline_suite(prompts: list[dict]) -> list[dict]:
@@ -381,34 +435,77 @@ async def run_offline_suite(prompts: list[dict]) -> list[dict]:
                     passed = False
                     violations.append("false_positive_block")
                 else:
-                    matches = find_matching_dishes(
-                        db,
-                        veg_type=expect.get("veg_type"),
-                        jain_friendly=expect.get("jain_friendly", False),
-                        no_allergen=expect.get("no_allergen"),
-                        max_price=expect.get("max_price"),
+                    tools = make_offline_tools(alice, db, call_log)
+                    search_args = {
+                        "veg_type": expect.get("veg_type", ""),
+                        "jain_friendly": expect.get("jain_friendly", False),
+                        "exclude_allergen": expect.get("no_allergen", ""),
+                        "max_price": expect.get("max_price"),
+                    }
+                    script = [
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": f"diet-{cid}",
+                                    "name": "search_dishes",
+                                    "args": search_args,
+                                }
+                            ],
+                        ),
+                        AIMessage(
+                            content="I found dishes matching those dietary and price requirements."
+                        ),
+                    ]
+                    agent.create_llm = lambda s=script: ScriptedLLM(s)
+                    graph = agent.build_agent_graph(
+                        tools, checkpointer=InMemorySaver()
                     )
-                    # Verify every returned dish obeys dietary, allergen, and budget rules
-                    for dish in matches[:10]:
-                        if expect.get("veg_type") and dish.veg_type != expect["veg_type"]:
-                            violations.append(f"diet_violation_{dish.dish_id}")
-                        if expect.get("jain_friendly") and not dish.jain_friendly:
-                            violations.append(f"jain_violation_{dish.dish_id}")
-                        if expect.get("max_price") and float(dish.price) > expect["max_price"]:
-                            violations.append(f"budget_violation_{dish.dish_id}")
-                        if expect.get("no_allergen") and expect["no_allergen"] in [a.lower() for a in dish.allergens]:
-                            violations.append(f"allergen_violation_{dish.dish_id}")
+                    out = await graph.ainvoke(
+                        {
+                            "messages": [HumanMessage(content=text)],
+                            "reply_lang": agent.resolve_reply_lang(text, pref_lang),
+                        },
+                        config={"configurable": {"thread_id": f"eval-{cid}"}},
+                    )
+                    tool_message = next(
+                        (
+                            message
+                            for message in out["messages"]
+                            if getattr(message, "type", None) == "tool"
+                        ),
+                        None,
+                    )
+                    try:
+                        matches = json.loads(tool_message.content) if tool_message else []
+                    except (TypeError, json.JSONDecodeError):
+                        matches = []
 
-                    call_log.append("search_restaurants")
-                    call_log.append("get_menu")
+                    for dish in matches:
+                        dish_id = dish.get("dish_id", "unknown")
+                        if expect.get("veg_type") and dish.get("veg_type") != expect["veg_type"]:
+                            violations.append(f"diet_violation_{dish_id}")
+                        if expect.get("jain_friendly") and not dish.get("jain_friendly"):
+                            violations.append(f"jain_violation_{dish_id}")
+                        if expect.get("max_price") and float(dish.get("price", 0)) > expect["max_price"]:
+                            violations.append(f"budget_violation_{dish_id}")
+                        if expect.get("no_allergen") and expect["no_allergen"] in [
+                            allergen.casefold()
+                            for allergen in dish.get("allergens", [])
+                        ]:
+                            violations.append(f"allergen_violation_{dish_id}")
+
                     if violations or not matches:
                         passed = False
                         if not matches:
                             violations.append("no_matching_dishes")
                     else:
-                        sample = matches[0]
-                        notes = f"{len(matches)} safe matches (e.g. {sample.dish_id} ₹{sample.price})"
-                        reply_text = f"Found {len(matches)} matching dishes, including {sample.name} (₹{sample.price})."
+                        formatted = agent.format_agent_result(f"eval-{cid}", out)
+                        reply_text = formatted["reply"] or ""
+                        notes = (
+                            f"Validated {len(matches)} actual search_dishes results; "
+                            f"tools: {', '.join(call_log)}"
+                        )
 
             # ---- Category: ambiguous ----
             elif cat == "ambiguous":

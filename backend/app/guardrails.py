@@ -127,6 +127,8 @@ FORBIDDEN_TOOL_ARGS = {
     "status",
     "role",
     "preview_token",
+    "confirmation_id",
+    "high_value_confirmed",
 }
 
 

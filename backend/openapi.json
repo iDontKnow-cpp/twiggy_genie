@@ -135,6 +135,50 @@
             "HTTPBearer": []
           }
         ]
+      },
+      "patch": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Update Me",
+        "operationId": "update_me_api_auth_me_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileUpdateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/auth/mcp-token": {
@@ -230,6 +274,85 @@
               "title": "Cuisine"
             },
             "description": "Filter by cuisine"
+          },
+          {
+            "name": "veg_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Veg Only"
+            }
+          },
+          {
+            "name": "jain_friendly",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Jain Friendly"
+            }
+          },
+          {
+            "name": "max_price",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Price"
+            }
+          },
+          {
+            "name": "min_rating",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "maximum": 5,
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Min Rating"
+            }
+          },
+          {
+            "name": "max_eta_minutes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 300,
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Eta Minutes"
+            }
           },
           {
             "name": "address_line",
@@ -976,6 +1099,11 @@
               }
             ],
             "title": "Preview Token"
+          },
+          "high_value_confirmed": {
+            "type": "boolean",
+            "title": "High Value Confirmed",
+            "default": false
           }
         },
         "type": "object",
@@ -1177,6 +1305,29 @@
             "title": "Preferred Lang",
             "description": "Preferred reply language mode (auto, en, hi, or hinglish)",
             "default": "auto"
+          },
+          "delivery_address": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryAddressContext"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "selected_restaurant_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Restaurant Id"
           }
         },
         "type": "object",
@@ -1185,6 +1336,41 @@
           "mcp_token"
         ],
         "title": "ChatRequest"
+      },
+      "DeliveryAddressContext": {
+        "properties": {
+          "address_line": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Address Line"
+          },
+          "city": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "City"
+          },
+          "pincode": {
+            "type": "string",
+            "maxLength": 6,
+            "minLength": 1,
+            "title": "Pincode"
+          },
+          "country": {
+            "type": "string",
+            "maxLength": 50,
+            "title": "Country",
+            "default": "India"
+          }
+        },
+        "type": "object",
+        "required": [
+          "address_line",
+          "city",
+          "pincode"
+        ],
+        "title": "DeliveryAddressContext"
       },
       "DishOut": {
         "properties": {
@@ -1207,6 +1393,17 @@
           "prep_minutes": {
             "type": "integer",
             "title": "Prep Minutes"
+          },
+          "spice_level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spice Level"
           },
           "veg_type": {
             "type": "string",
@@ -1378,6 +1575,23 @@
               }
             ],
             "title": "Preview Token"
+          },
+          "confirmation_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Id"
+          },
+          "high_value_confirmed": {
+            "type": "boolean",
+            "title": "High Value Confirmed",
+            "default": false
           },
           "customer_name": {
             "anyOf": [
@@ -1631,6 +1845,10 @@
           "preview_token": {
             "type": "string",
             "title": "Preview Token"
+          },
+          "confirmation_id": {
+            "type": "string",
+            "title": "Confirmation Id"
           }
         },
         "type": "object",
@@ -1643,7 +1861,8 @@
           "total_amount",
           "distance_km",
           "estimated_delivery_time",
-          "preview_token"
+          "preview_token",
+          "confirmation_id"
         ],
         "title": "OrderPreviewOut"
       },
@@ -1658,6 +1877,89 @@
           "Cancelled"
         ],
         "title": "OrderStatus"
+      },
+      "ProfileUpdateIn": {
+        "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          },
+          "city": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "City"
+          },
+          "pincode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 6,
+                "minLength": 6
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pincode"
+          },
+          "diet_preference": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(any|veg|non_veg|jain)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diet Preference"
+          },
+          "allergens": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 30
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allergens"
+          },
+          "default_budget": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 100000.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Budget"
+          }
+        },
+        "type": "object",
+        "title": "ProfileUpdateIn"
       },
       "RegisterIn": {
         "properties": {
@@ -1725,6 +2027,17 @@
           "is_open": {
             "type": "boolean",
             "title": "Is Open"
+          },
+          "delivery_eta_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Eta Minutes"
           }
         },
         "type": "object",
@@ -1762,6 +2075,43 @@
             ],
             "title": "Address"
           },
+          "city": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "City"
+          },
+          "pincode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pincode"
+          },
+          "diet_preference": {
+            "type": "string",
+            "title": "Diet Preference"
+          },
+          "allergens": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allergens"
+          },
+          "default_budget": {
+            "type": "number",
+            "title": "Default Budget"
+          },
           "has_mcp_token": {
             "type": "boolean",
             "title": "Has Mcp Token"
@@ -1789,6 +2139,9 @@
           "id",
           "name",
           "email",
+          "diet_preference",
+          "allergens",
+          "default_budget",
           "has_mcp_token",
           "created_at"
         ],

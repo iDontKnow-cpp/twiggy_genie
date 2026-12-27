@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -62,6 +63,7 @@ AMBIGUOUS_LOCALITY_PATTERN = re.compile(
 )
 
 DistanceAdapter = Callable[[float, float, float, float], float]
+PREVIEW_CONFIRMATION_TTL_SECONDS = 600
 
 
 def _delivery_error(
@@ -149,6 +151,34 @@ def haversine_distance_km(
     return radius_km * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def estimate_delivery_eta_minutes(
+    restaurant: Any,
+    prep_minutes: int,
+    city: str,
+    distance_adapter: DistanceAdapter = haversine_distance_km,
+) -> int:
+    restaurant_lat = restaurant.latitude
+    restaurant_lng = restaurant.longitude
+    customer_coordinates = CITY_CENTERS.get(normalize_city(city))
+    if (
+        restaurant_lat is None
+        or restaurant_lng is None
+        or customer_coordinates is None
+    ):
+        raise _delivery_error(
+            "RESTAURANT_LOCATION_UNAVAILABLE",
+            "Delivery distance cannot be estimated for this restaurant.",
+            status_code=status.HTTP_409_CONFLICT,
+        )
+    straight_line_km = distance_adapter(
+        float(restaurant_lat),
+        float(restaurant_lng),
+        *customer_coordinates,
+    )
+    road_distance_km = straight_line_km * 1.3
+    return max(0, int(prep_minutes)) + math.ceil(road_distance_km / 18 * 60) + 4
+
+
 def build_delivery_quote(
     restaurant: Any,
     dishes_and_quantities: list[tuple[Any, int]],
@@ -169,19 +199,16 @@ def build_delivery_quote(
             status_code=status.HTTP_409_CONFLICT,
         )
 
-    restaurant_lat = restaurant.latitude
-    restaurant_lng = restaurant.longitude
-    customer_lat, customer_lng = CITY_CENTERS[address["city"]]
-    if restaurant_lat is None or restaurant_lng is None:
+    if restaurant.latitude is None or restaurant.longitude is None:
         raise _delivery_error(
             "RESTAURANT_LOCATION_UNAVAILABLE",
             "Delivery distance cannot be estimated for this restaurant.",
             status_code=status.HTTP_409_CONFLICT,
         )
-
+    customer_lat, customer_lng = CITY_CENTERS[address["city"]]
     straight_line_km = distance_adapter(
-        float(restaurant_lat),
-        float(restaurant_lng),
+        float(restaurant.latitude),
+        float(restaurant.longitude),
         customer_lat,
         customer_lng,
     )
@@ -201,11 +228,20 @@ def build_delivery_quote(
     }
 
 
-def signed_snapshot(snapshot: dict[str, Any]) -> str:
+def signed_snapshot(
+    snapshot: dict[str, Any],
+    issued_at: int | None = None,
+) -> str:
     secret = os.getenv("ORDER_SNAPSHOT_SECRET") or os.getenv("DATABASE_URL")
     if not secret:
         raise RuntimeError("ORDER_SNAPSHOT_SECRET or DATABASE_URL must be configured.")
-    payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    issued = issued_at if issued_at is not None else int(time.time())
+    claims = {
+        "snapshot": snapshot,
+        "issued_at": issued,
+        "expires_at": issued + PREVIEW_CONFIRMATION_TTL_SECONDS,
+    }
+    payload = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
     signature = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()
     return ".".join(
         (
@@ -215,5 +251,36 @@ def signed_snapshot(snapshot: dict[str, Any]) -> str:
     )
 
 
-def verify_snapshot(snapshot: dict[str, Any], token: str | None) -> bool:
-    return bool(token) and hmac.compare_digest(signed_snapshot(snapshot), token or "")
+def verify_snapshot(
+    snapshot: dict[str, Any],
+    token: str | None,
+    now: int | None = None,
+) -> bool:
+    if not token:
+        return False
+    secret = os.getenv("ORDER_SNAPSHOT_SECRET") or os.getenv("DATABASE_URL")
+    if not secret:
+        raise RuntimeError("ORDER_SNAPSHOT_SECRET or DATABASE_URL must be configured.")
+    try:
+        payload_part, signature_part = token.split(".", 1)
+        payload = base64.urlsafe_b64decode(payload_part + "=" * (-len(payload_part) % 4))
+        signature = base64.urlsafe_b64decode(
+            signature_part + "=" * (-len(signature_part) % 4)
+        )
+        expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, signature):
+            return False
+        claims = json.loads(payload)
+    except (ValueError, json.JSONDecodeError):
+        return False
+
+    current_time = now if now is not None else int(time.time())
+    issued_at = claims.get("issued_at")
+    expires_at = claims.get("expires_at")
+    return (
+        isinstance(issued_at, int)
+        and isinstance(expires_at, int)
+        and issued_at <= current_time < expires_at
+        and expires_at - issued_at == PREVIEW_CONFIRMATION_TTL_SECONDS
+        and claims.get("snapshot") == snapshot
+    )

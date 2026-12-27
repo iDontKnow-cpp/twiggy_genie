@@ -16,6 +16,7 @@ import {
   removeFromCart,
   saveToken,
   updateCartItem,
+  updateProfile,
 } from "./api.js";
 import AuthModal from "./components/AuthModal.jsx";
 import CartDrawer from "./components/CartDrawer.jsx";
@@ -32,26 +33,11 @@ const EMPTY_CART = {
   total_amount: 0,
 };
 
-const SERVICEABLE_CITIES = [
-  "Bengaluru",
-  "Mumbai",
-  "Delhi",
-  "Hyderabad",
-  "Chennai",
-  "Pune",
-];
-
 export default function App() {
   const [user, setUser] = useState(null);
   const [mcpToken, setMcpToken] = useState("");
   const [authChecking, setAuthChecking] = useState(true);
   const [deliveryAddress, setDeliveryAddress] = useState(null);
-  const [addressLineInput, setAddressLineInput] = useState("");
-  const [cityInput, setCityInput] = useState("");
-  const [pincodeInput, setPincodeInput] = useState("");
-  const [savingAddress, setSavingAddress] = useState(false);
-  const [serviceableCities, setServiceableCities] = useState(SERVICEABLE_CITIES);
-  const [unsupportedCity, setUnsupportedCity] = useState(false);
   const [restaurants, setRestaurants] = useState([]);
   const [search, setSearch] = useState("");
   const [selectedRestaurant, setSelectedRestaurant] = useState(null);
@@ -80,7 +66,7 @@ export default function App() {
           if (restoredUser) {
             const tokenData = await fetchMcpToken();
             setMcpToken(tokenData.token);
-            await restoreDeliveryAddress(restoredUser.id);
+            await restoreDeliveryAddress(restoredUser);
           }
         }
       } catch (err) {
@@ -93,7 +79,6 @@ export default function App() {
   }, []);
 
   async function loadRestaurants(query, address = deliveryAddress) {
-    if (!address) return [];
     try {
       const data = await fetchRestaurants(query, address);
       setRestaurants(data);
@@ -121,79 +106,46 @@ export default function App() {
     }
   }
 
-  async function restoreDeliveryAddress(userId) {
-    const key = `twiggy_delivery_address_${userId}`;
-    let savedAddress;
+  async function restoreDeliveryAddress(profile) {
+    const key = `twiggy_delivery_address_${profile.id}`;
+    let savedAddress = profile.address && profile.city && profile.pincode
+      ? {
+          address_line: profile.address,
+          city: profile.city,
+          pincode: profile.pincode,
+          country: "India",
+        }
+      : null;
     try {
-      savedAddress = JSON.parse(sessionStorage.getItem(key) || "null");
+      savedAddress =
+        savedAddress || JSON.parse(sessionStorage.getItem(key) || "null");
     } catch {
       sessionStorage.removeItem(key);
       return;
     }
-    if (!savedAddress) return;
+    if (!savedAddress) {
+      setDeliveryAddress(null);
+      setRestaurants(await fetchRestaurants("").catch(() => []));
+      return;
+    }
 
     const restaurantsForAddress = await fetchRestaurants("", savedAddress).catch(
       () => null
     );
     if (!restaurantsForAddress) {
       sessionStorage.removeItem(key);
+      setDeliveryAddress(null);
+      setRestaurants(await fetchRestaurants("").catch(() => []));
       return;
     }
-    setAddressLineInput(savedAddress.address_line);
-    setCityInput(savedAddress.city);
-    setPincodeInput(savedAddress.pincode);
     setDeliveryAddress(savedAddress);
     setRestaurants(restaurantsForAddress);
-  }
-
-  async function handleAddressSubmit(event) {
-    event.preventDefault();
-    if (savingAddress) return;
-
-    const address = {
-      address_line: addressLineInput.trim(),
-      city: cityInput.trim(),
-      pincode: pincodeInput.trim(),
-      country: "India",
-    };
-    setSavingAddress(true);
-    setError("");
-    try {
-      const restaurantsForAddress = await fetchRestaurants("", address);
-      setRestaurants(restaurantsForAddress);
-      setDeliveryAddress(address);
-      setUnsupportedCity(false);
-      sessionStorage.setItem(
-        `twiggy_delivery_address_${user.id}`,
-        JSON.stringify(address)
-      );
-      setSelectedRestaurant(null);
-      setMenu([]);
-    } catch (err) {
-      if (err.code === "UNSUPPORTED_CITY") {
-        setServiceableCities(err.serviceableCities);
-        setUnsupportedCity(true);
-      } else {
-        setUnsupportedCity(false);
-      }
-      setError(err.message);
-    } finally {
-      setSavingAddress(false);
-    }
-  }
-
-  function chooseServiceableCity(city) {
-    setCityInput(city);
-    setAddressLineInput("");
-    setPincodeInput("");
-    setUnsupportedCity(false);
-    setError("");
   }
 
   function handleChangeAddress() {
     sessionStorage.removeItem(`twiggy_delivery_address_${user.id}`);
     setDeliveryAddress(null);
-    setRestaurants([]);
+    loadRestaurants("", null);
     setSelectedRestaurant(null);
     setMenu([]);
   }
@@ -223,7 +175,7 @@ export default function App() {
     flash(`Welcome, ${authData.user.name}!`);
     const authenticatedUser = await loadUserData();
     if (authenticatedUser) {
-      await restoreDeliveryAddress(authenticatedUser.id);
+      await restoreDeliveryAddress(authenticatedUser);
     }
   }
 
@@ -287,11 +239,31 @@ export default function App() {
   }
 
   async function handlePreviewOrder(address) {
-    return previewOrder(address);
+    const preview = await previewOrder(address);
+    const savedAddress = preview.address;
+    const updatedUser = await updateProfile({
+      address: savedAddress.address_line,
+      city: savedAddress.city,
+      pincode: savedAddress.pincode,
+    });
+    setUser(updatedUser);
+    setDeliveryAddress(savedAddress);
+    sessionStorage.setItem(
+      `twiggy_delivery_address_${updatedUser.id}`,
+      JSON.stringify(savedAddress)
+    );
+    return preview;
   }
 
-  async function handlePlaceOrder(address, previewToken) {
-    const newOrder = await placeOrder(address, previewToken);
+  async function handleProfileUpdate(payload) {
+    const updatedUser = await updateProfile(payload);
+    setUser(updatedUser);
+    flash("Profile preferences saved.");
+    return updatedUser;
+  }
+
+  async function handlePlaceOrder(address, previewToken, highValueConfirmed) {
+    const newOrder = await placeOrder(address, previewToken, highValueConfirmed);
     setCart(EMPTY_CART);
     setShowCart(false);
     setOrders((prev) => [newOrder, ...prev]);
@@ -352,96 +324,12 @@ export default function App() {
             <p>Sign in to discover your next favourite meal, delivered from restaurants near you.</p>
             <div className="auth-promise">
               <span aria-hidden="true">✓</span>
-              <span>First, sign in. Then choose where to deliver.</span>
+              <span>Sign in now. Add your delivery address at checkout.</span>
             </div>
           </section>
           <AuthModal onSuccess={handleAuthSuccess} required />
         </main>
         <div className="auth-footer">Made for your next delicious moment.</div>
-      </div>
-    );
-  }
-
-  if (!deliveryAddress) {
-    return (
-      <div className="auth-screen">
-        <div className="brand">Twiggy Genie</div>
-        <main className="auth-content">
-          <h1>Where should we deliver?</h1>
-          <p className="muted">
-            Enter the destination address to see restaurants that deliver there.
-            Ordering for a friend? Enter their delivery address.
-          </p>
-          {error && <div className="banner error">{error}</div>}
-          <section className="panel service-area-panel">
-            <strong>
-              {unsupportedCity
-                ? "We don't deliver to that city yet. Choose a delivery city:"
-                : "Currently available delivery cities"}
-            </strong>
-            <p className="muted small">
-              Select a city to fill it in, then enter the full recipient address and matching PIN code.
-            </p>
-            <div className="city-options">
-              {serviceableCities.map((city) => (
-                <button
-                  className={cityInput === city ? "city-option selected" : "city-option"}
-                  key={city}
-                  onClick={() => chooseServiceableCity(city)}
-                  type="button"
-                >
-                  {city}
-                </button>
-              ))}
-            </div>
-          </section>
-          <form className="panel form address-form" onSubmit={handleAddressSubmit}>
-            <label>
-              Address
-              <input
-                value={addressLineInput}
-                onChange={(event) => setAddressLineInput(event.target.value)}
-                maxLength={500}
-                autoComplete="street-address"
-                required
-              />
-            </label>
-            <label>
-              City
-              <input
-                value={cityInput}
-                onChange={(event) => setCityInput(event.target.value)}
-                list="serviceable-cities"
-                autoComplete="address-level2"
-                required
-              />
-              <datalist id="serviceable-cities">
-                {serviceableCities.map((city) => <option key={city} value={city} />)}
-              </datalist>
-            </label>
-            <label>
-              PIN code
-              <input
-                value={pincodeInput}
-                onChange={(event) =>
-                  setPincodeInput(event.target.value.replace(/\D/g, "").slice(0, 6))
-                }
-                inputMode="numeric"
-                autoComplete="postal-code"
-                pattern="[1-9][0-9]{5}"
-                title="Enter a valid 6-digit Indian PIN code"
-                required
-              />
-            </label>
-            <label>
-              Country
-              <input value="India" readOnly />
-            </label>
-            <button className="btn-primary" type="submit" disabled={savingAddress}>
-              {savingAddress ? "Checking delivery..." : "Show restaurants"}
-            </button>
-          </form>
-        </main>
       </div>
     );
   }
@@ -459,10 +347,16 @@ export default function App() {
           >
             Restaurants
           </button>
-          <span className="muted small">Delivering to {deliveryAddress.city}</span>
-          <button className="btn-nav" onClick={handleChangeAddress}>
-            Change address
-          </button>
+          {deliveryAddress ? (
+            <>
+              <span className="muted small">Delivering to {deliveryAddress.city}</span>
+              <button className="btn-nav" onClick={handleChangeAddress}>
+                Change address
+              </button>
+            </>
+          ) : (
+            <span className="muted small">Delivery destination entered at checkout</span>
+          )}
           {user && (
             <>
               <button
@@ -622,6 +516,7 @@ export default function App() {
           user={user}
           darkMode={darkMode}
           onToggleDarkMode={() => setDarkMode((enabled) => !enabled)}
+          onSaveProfile={handleProfileUpdate}
           onClose={() => setShowSettings(false)}
         />
       )}

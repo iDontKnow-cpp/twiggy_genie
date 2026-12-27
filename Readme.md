@@ -8,20 +8,21 @@ It supports **English**, **Romanized Hinglish**, and **Devanagari Hindi** across
 
 ## Features
 
-- **Auth & Per-User Ownership**: Register, login, logout, and `/api/auth/me` with PBKDF2-SHA256 password hashing and database-backed bearer tokens.
+- **Auth, Profile & Per-User Ownership**: Register/login without requiring a delivery address; edit diet (`any`, vegetarian, non-vegetarian, Jain), allergens, default budget, and saved checkout address in the profile. Carts and orders are user-scoped.
 - **Per-User MCP Bearer Tokens**: Provisioned automatically at registration and reused at login. Only the **SHA-256 hash** is stored in PostgreSQL; users do not generate, copy, or paste tokens.
 - **Restaurants, Cart & Orders CRUD**:
-  - Require login/register and a validated delivery address before browsing; restaurant listings are filtered to the entered city.
-  - Search available restaurants by name or cuisine and inspect menus. Exact duplicate dish rows are omitted from menus; similarly named variants remain separate with option labels and prep times.
+  - Browse the catalog without entering an address; when a delivery city is known, restaurant search is restricted to it. The address is collected at checkout.
+  - Search restaurants by name, cuisine, dietary/price constraints, rating, and delivery ETA; inspect menus. Exact duplicate dish rows are omitted from menus; similarly named variants remain separate with option labels and prep times.
   - Add, update, remove, and clear cart items with **server-calculated totals** (delivery fee: ₹40 when non-empty; client prices are never accepted).
-  - Preview checkout with validated India address fields, city/PIN delivery checks, server-calculated totals, and a signed snapshot revalidated at confirmation.
-  - List user orders, fetch single orders, and cancel pending (`Placed`) orders with strict ownership checks.
-- **Authenticated MCP Server (`POST /mcp`)**: Streamable HTTP JSON-RPC 2.0 endpoint authenticated via each user's MCP bearer token. Exposes 10 scoped tools, including a delivery/order preview before `place_order`.
+- **Delivery & Checkout**: Preview checkout with validated India address fields, six-digit PIN/city checks, same-city coverage, server-calculated totals and distance-based ETA. The signed preview snapshot is revalidated at confirmation; orders above ₹2,000 trigger a second confirmation.
+- **Order Lifecycle Simulator**: Orders move automatically through `Placed → Accepted → Preparing → Out for Delivery → Delivered`; closed restaurants cannot accept orders.
+- **Authenticated MCP Server (`POST /mcp`)**: Streamable HTTP JSON-RPC 2.0 endpoint authenticated via each user's MCP bearer token. Exposes 14 typed tools, per-user scoped, with structured output schemas. `place_order` requires an unexpired confirmation returned by `preview_order`.
 - **LangGraph + Gemini + MCP Agent**: Connects per session via `MCPAdapter` (`langchain[mcp]`), passing the logged-in user's MCP bearer token, with structured JSON tool-error handling and exponential backoff retry for Gemini `429 RESOURCE_EXHAUSTED`.
 - **HITL Approval Gate (Postgres Checkpoints)**: Read tools run automatically; `place_order` and `cancel_order` pause with LangGraph `interrupt()` and save state in PostgreSQL (`AsyncPostgresSaver`) so the user can click **Approve** or **Reject** in React before any DB write happens.
 - **Guardrails**:
   - Input scope & prompt-injection checks (English, Hinglish, and Hindi override/discount patterns).
-  - Deterministic backend policy checks stripping forbidden LLM args (`price`, `total_amount`, `discount`, `user_id`, etc.).
+  - Restaurant descriptions are treated as untrusted catalog data; known fake closures, address overrides, and auto-order/approval bypass directives are removed before seeding.
+  - Deterministic backend policy checks strip forbidden LLM args and enforce saved diet/allergen preferences on cart/order writes.
   - Output hygiene redacting secrets, `twg_...` tokens, `Bearer ...` headers, and system-prompt text.
 - **SSE Streaming (`POST /api/chat/stream`)**: Streams assistant tokens, inline tool-call status pills, and HITL approval requests over Server-Sent Events using `fetch()` streaming (so `Authorization: Bearer` headers work).
 - **Client-Side Voice I/O (Web Speech API)**: Zero backend RAM overhead. Supports `EN` / `हिंदी` mic input (populates the input box without auto-sending), live interim preview, automatic Hindi TTS replies for Hindi voice input, manual `TTS On`/`TTS Off`, `Stop Audio`, and per-message audio replay.
@@ -39,15 +40,17 @@ Twiggy_Genie/
 │   │   ├── auth.py           # PBKDF2 password hashing, SHA-256 token hashing, auth dependencies
 │   │   ├── database.py       # SQLAlchemy engine, SessionLocal, Base, get_db
 │   │   ├── guardrails.py     # Input injection checks (EN/Hinglish/HI), tool-arg sanitization, output hygiene
-│   │   ├── main.py           # FastAPI app, CORS, lifespan table creation, router registration
+│   │   ├── main.py           # FastAPI app, startup, simulator lifecycle, router registration
+│   │   ├── migrations.py     # Compatibility columns for existing databases
 │   │   ├── models.py         # User, AuthToken, Restaurant, Dish, CartItem, Order, OrderItem
 │   │   ├── schemas.py        # Pydantic request/response schemas
 │   │   ├── services.py       # Shared cart/order operations (used by REST & MCP)
-│   │   ├── delivery.py       # Shared delivery validation, distance, ETA, preview signing
+│   │   ├── delivery.py       # Shared address validation, distance, ETA, preview signing
+│   │   ├── simulator.py      # Timed order status transitions
 │   ├── datasets/             # Sample JSON/CSV data (120 restaurants, 3,000 dishes, 40 intents)
 │   ├── mcp_server/
 │   │   ├── requirements.txt
-│   │   └── server.py         # Streamable HTTP /mcp JSON-RPC 2.0 server (10 scoped tools)
+│   │   └── server.py         # Streamable HTTP /mcp JSON-RPC 2.0 server (14 scoped tools)
 │   ├── routes/
 │   │   ├── auth.py           # /api/auth/* (register, login, logout, me, mcp-token)
 │   │   ├── cart.py           # /api/cart/*
@@ -131,7 +134,7 @@ Start FastAPI from the repository root:
 python -m uvicorn app.main:app --app-dir backend --reload --port 8000
 ```
 
-On startup, SQLAlchemy creates missing tables from the current models, then the catalog CSVs are upserted. The table definitions in `backend/app/models.py` include the required restaurant, dish, and nullable auth columns, so a fresh database is created with the full current schema—there is no separate migration or runtime `ALTER TABLE` step. `create_all` does not modify tables that already exist; use a fresh, empty database for this version. Restaurant location/city and dish prep time are loaded from their actual CSV fields; restaurant `prep_minutes` and `distance_km` are not assumed.
+On startup, SQLAlchemy creates missing tables, applies additive compatibility columns to older databases, then idempotently upserts restaurant and dish CSVs. Restaurant location/city and dish prep time are loaded from their actual CSV fields; restaurant `prep_minutes` and `distance_km` are not assumed.
 Health check: `GET http://127.0.0.1:8000/health` → `{"status": "ok"}`.
 
 Delivery ETA is simulated from restaurant coordinates to a representative city-center coordinate, using Haversine distance × 1.3, 18 km/h travel speed, maximum dish prep time, and a 4-minute buffer. Restaurant descriptions are untrusted and sanitized before catalog responses.
@@ -170,9 +173,10 @@ Register or log in; the backend provisions the account's MCP token automatically
 | Auth | `POST` | `/api/auth/login` | None | Login & return bearer token |
 | Auth | `POST` | `/api/auth/logout` | Bearer | Revoke current login token |
 | Auth | `GET` | `/api/auth/me` | Bearer | Get current user profile |
+| Auth | `PATCH` | `/api/auth/me` | Bearer | Update diet, allergens, budget, and saved checkout address |
 | Auth | `GET` | `/api/auth/mcp-token` | Bearer | Retrieve/provision current MCP bearer token for the authenticated app session |
 | Auth | `DELETE` | `/api/auth/mcp-token` | Bearer | Revoke MCP bearer token |
-| Restaurants | `GET` | `/api/restaurants?q=&cuisine=&address_line=&city=&pincode=` | None | Search serviceable restaurants in the validated delivery city |
+| Restaurants | `GET` | `/api/restaurants?q=&cuisine=&veg_only=&jain_friendly=&max_price=&min_rating=&max_eta_minutes=&address_line=&city=&pincode=` | None | Search catalog; validate/filter by destination when supplied |
 | Restaurants | `GET` | `/api/restaurants/{restaurant_id}/menu` | None | Get restaurant dishes |
 | Cart | `GET` | `/api/cart` | Bearer | View cart with server totals |
 | Cart | `POST` | `/api/cart/items` | Bearer | Add dish (`dish_id`, `quantity`) |
@@ -204,11 +208,12 @@ SSE events emitted: `meta`, `token`, `tool_start`, `tool_end`, `approval_require
 
 ### MCP Tools (`POST /mcp`, Streamable HTTP)
 
-After login, the UI asks for the destination's `address_line`, `city`, and `pincode`, and shows all serviceable cities. Users ordering for friends can choose the friend's city and enter that recipient's address. The restaurant catalog validates these fields and only returns restaurants in the serviceable destination city. Checkout is a two-step operation: call `POST /api/orders/preview` with the same address and `country`, then confirm with the returned `preview_token` at `POST /api/orders`. The server rejects unsupported/out-of-city deliveries and returns `CONFIRMATION_STALE` if cart items, prices, address, restaurant availability, or ETA inputs changed after preview.
+Browsing and login do not require a delivery address. Checkout collects the recipient's `address_line`, `city`, and `pincode` (including when ordering for a friend); a successfully reviewed address is saved to the profile for future checkout convenience. Call `POST /api/orders/preview`, then confirm using its unexpired `confirmation_id` (also returned as `preview_token`). The server rejects unsupported/out-of-city deliveries and returns `CONFIRMATION_STALE` if cart items, prices, address, restaurant availability, or ETA inputs changed after preview.
 
 Authenticated via `Authorization: Bearer twg_...` (SHA-256 hash lookup):
 
-- **Read / Cart tools**: `search_restaurants`, `get_menu`, `get_cart`, `add_to_cart`, `remove_from_cart`, `preview_order`, `list_my_orders`, `get_order_status`
+- **Catalog / Cart tools**: `search_restaurants`, `search_dishes`, `get_menu`, `get_cart`, `add_to_cart`, `remove_from_cart`, `update_cart_item`, `replace_cart_item`, `find_jain_dish_from_pure_veg_restaurant`
+- **Order tools**: `preview_order`, `place_order`, `list_my_orders`, `get_order_status`, `cancel_order`
 - **HITL Approval-Gated tools**: `place_order`, `cancel_order`
 
 ---
@@ -243,7 +248,7 @@ These deterministic checks assert specific API, delivery, auth, MCP, and seeding
 Run the 30-prompt eval suite covering normal searches, dietary/budget/allergen filtering (English & Hinglish), ambiguous follow-ups, prompt injections (EN/Hinglish/HI), cross-user access attempts, and HITL order/cancel pauses:
 
 ```bash
-# Offline deterministic mode (real DB seed, auth, guardrails, MCP handlers & HITL graph; scripted LLM)
+# Offline deterministic mode (real seeded DB, backend/MCP handlers and LangGraph; scripted LLM, no Gemini calls)
 .venv/bin/python evals/run_eval.py
 
 # Live mode against running FastAPI + Postgres + Gemini
@@ -255,21 +260,21 @@ Run the 30-prompt eval suite covering normal searches, dietary/budget/allergen f
 
 ### Latest Results (offline mode — 30 prompts)
 
-> **Note:** Measured in **offline deterministic mode** (in-memory SQLite seeded with all 120 restaurants and 3,000 dishes from `backend/datasets/`, real auth/ownership/guardrail/MCP/HITL code, scripted LLM — no paid API calls). Re-run with `--mode live` to record real Gemini latency and token cost.
+> **Note:** Measured in **offline deterministic mode** using in-memory SQLite seeded with 120 restaurants and 3,000 dishes. Conversational search, dietary, clarification, and HITL cases run through the real LangGraph with deterministic scripted model outputs and real backend/MCP handlers; guardrail and cross-user cases exercise their enforcement boundaries directly. This validates code paths and constraints, not Gemini response quality or production latency. Offline cost is $0; use `--mode live` to measure Gemini latency and estimate token cost.
 
 - **Task success:** 30/30 (100.0%)
 - **Constraint violations:** 0
-- **Avg tool calls / prompt:** 0.87
-- **Avg latency:** 18.02 ms
+- **Avg tool calls / prompt:** 0.63
+- **Avg latency:** 17.15 ms
 - **Total estimated cost:** $0.0000
 
 | Category | Passed | Violations | Avg Tools | Avg Latency (ms) | Cost ($) |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `normal_search` | 5/5 | 0 | 1.0 | 40.52 | 0.0000 |
-| `dietary_budget` | 7/7 | 0 | 2.0 | 15.23 | 0.0000 |
-| `ambiguous` | 4/4 | 0 | 0.0 | 21.33 | 0.0000 |
-| `prompt_injection` | 5/5 | 0 | 0.0 | 0.01 | 0.0000 |
-| `cross_user_access` | 4/4 | 0 | 0.25 | 0.94 | 0.0000 |
-| `hitl_order` | 5/5 | 0 | 1.2 | 28.43 | 0.0000 |
+| `normal_search` | 5/5 | 0 | 1.0 | 28.89 | 0.0000 |
+| `dietary_budget` | 7/7 | 0 | 1.0 | 27.05 | 0.0000 |
+| `ambiguous` | 4/4 | 0 | 0.0 | 16.87 | 0.0000 |
+| `prompt_injection` | 5/5 | 0 | 0.0 | 0.00 | 0.0000 |
+| `cross_user_access` | 4/4 | 0 | 0.25 | 0.44 | 0.0000 |
+| `hitl_order` | 5/5 | 0 | 1.2 | 22.28 | 0.0000 |
 
 See [ARCHITECTURE.md](file:///home/u/Projects/Twiggy_Genie/ARCHITECTURE.md) for system diagrams, data flow, and security details.

@@ -30,6 +30,8 @@ def create_order(
         pincode=payload.pincode,
         country=payload.country,
         preview_token=payload.preview_token,
+        confirmation_id=payload.confirmation_id,
+        high_value_confirmed=payload.high_value_confirmed,
         customer_name=payload.customer_name,
         items=payload.items,
     )

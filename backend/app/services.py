@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -23,6 +24,49 @@ from app.schemas import (
 )
 
 DELIVERY_FEE = Decimal("40.00")
+ALLERGEN_ALIASES = {
+    "moongfali": "peanut",
+    "groundnut": "peanut",
+    "milk": "dairy",
+}
+
+
+def normalize_allergen(value: str) -> str:
+    normalized = value.strip().casefold()
+    return ALLERGEN_ALIASES.get(normalized, normalized)
+
+
+def validate_dish_for_user(user: User, dish: Dish) -> None:
+    """Enforce saved diet and allergen preferences at the server write boundary."""
+    diet = (user.diet_preference or "any").casefold()
+    if diet == "veg" and dish.veg_type != "veg":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This dish does not match your vegetarian profile.",
+        )
+    if diet == "jain" and (
+        dish.veg_type != "veg" or not dish.jain_friendly
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This dish does not match your Jain profile.",
+        )
+
+    blocked_allergens = {
+        normalize_allergen(allergen) for allergen in (user.allergens or [])
+    }
+    dish_allergens = {
+        normalize_allergen(allergen) for allergen in (dish.allergens or [])
+    }
+    matched_allergens = blocked_allergens.intersection(dish_allergens)
+    if matched_allergens:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "ALLERGEN_CONFLICT",
+                "message": "This dish contains an allergen in your saved profile.",
+            },
+        )
 
 
 def build_cart_out(user_id: int, db: Session) -> CartOut:
@@ -84,6 +128,13 @@ def add_dish_to_cart(user_id: int, dish_id: str, quantity: int, db: Session) -> 
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This dish is currently unavailable",
         )
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    validate_dish_for_user(user, dish)
 
     # Keep a cart tied to one restaurant at a time.
     existing_items = db.query(CartItem).filter(CartItem.user_id == user_id).all()
@@ -133,8 +184,56 @@ def update_cart_item_qty(user_id: int, dish_id: str, quantity: int, db: Session)
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Dish not found in your cart",
         )
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    validate_dish_for_user(user, row.dish)
 
     row.quantity = quantity
+    db.commit()
+    return build_cart_out(user_id, db)
+
+
+def replace_dish_in_cart(
+    user_id: int,
+    old_dish_id: str,
+    new_dish_id: str,
+    db: Session,
+) -> CartOut:
+    row = (
+        db.query(CartItem)
+        .filter(CartItem.user_id == user_id, CartItem.dish_id == old_dish_id)
+        .first()
+    )
+    new_dish = db.query(Dish).filter(Dish.dish_id == new_dish_id).first()
+    user = db.query(User).filter(User.id == user_id).first()
+    if row is None or new_dish is None or user is None:
+        raise HTTPException(status_code=404, detail="Cart item or replacement dish not found")
+    if not new_dish.is_available:
+        raise HTTPException(status_code=400, detail="This dish is currently unavailable")
+    validate_dish_for_user(user, new_dish)
+    if row.dish.restaurant_id != new_dish.restaurant_id:
+        raise HTTPException(
+            status_code=400,
+            detail="A replacement dish must come from the same restaurant.",
+        )
+
+    duplicate = (
+        db.query(CartItem)
+        .filter(
+            CartItem.user_id == user_id,
+            CartItem.dish_id == new_dish_id,
+            CartItem.id != row.id,
+        )
+        .first()
+    )
+    if duplicate:
+        if duplicate.quantity + row.quantity > 20:
+            raise HTTPException(status_code=400, detail="Maximum quantity per dish is 20")
+        duplicate.quantity += row.quantity
+        db.delete(row)
+    else:
+        row.dish_id = new_dish_id
     db.commit()
     return build_cart_out(user_id, db)
 
@@ -215,6 +314,7 @@ def _get_order_pairs(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Dish {row.dish_id} is unavailable",
                 )
+            validate_dish_for_user(user, row.dish)
             pairs.append((row.dish, row.quantity))
     else:
         for req_item in items or []:
@@ -229,6 +329,7 @@ def _get_order_pairs(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Dish {req_item.dish_id} is unavailable",
                 )
+            validate_dish_for_user(user, dish)
             pairs.append((dish, req_item.quantity))
 
     restaurant_ids = {dish.restaurant_id for dish, _ in pairs}
@@ -317,6 +418,7 @@ def _build_order_snapshot(
         "distance_km": quote["distance_km"],
         "estimated_delivery_time": quote["estimated_delivery_time"],
     }
+    confirmation_id = signed_snapshot(snapshot)
     quote.update(
         {
             "restaurant_id": restaurant_id,
@@ -325,7 +427,8 @@ def _build_order_snapshot(
             "subtotal": float(subtotal),
             "delivery_fee": float(DELIVERY_FEE),
             "total_amount": float(total_amount),
-            "preview_token": signed_snapshot(snapshot),
+            "preview_token": confirmation_id,
+            "confirmation_id": confirmation_id,
         }
     )
     return snapshot, pairs, using_cart, restaurant, quote
@@ -353,6 +456,8 @@ def place_order_for_user(
     city: str | None,
     pincode: str | None,
     preview_token: str | None,
+    confirmation_id: str | None = None,
+    high_value_confirmed: bool = False,
     country: str | None = "India",
     customer_name: str | None = None,
     items: list[OrderItemIn] | None = None,
@@ -363,7 +468,7 @@ def place_order_for_user(
             user, db, address_line, city, pincode, country, items
         )
     except HTTPException as exc:
-        if preview_token:
+        if preview_token or confirmation_id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
@@ -372,12 +477,21 @@ def place_order_for_user(
                 },
             ) from exc
         raise
-    if not verify_snapshot(snapshot, preview_token):
+    token = confirmation_id or preview_token
+    if not verify_snapshot(snapshot, token):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "code": "CONFIRMATION_STALE",
                 "message": "Your cart, address, restaurant status, or price changed. Review the updated order before confirming.",
+            },
+        )
+    if preview["total_amount"] > 2000 and not high_value_confirmed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "HIGH_VALUE_CONFIRMATION_REQUIRED",
+                "message": "This order exceeds ₹2,000. Confirm the high-value order separately.",
             },
         )
 
@@ -404,6 +518,7 @@ def place_order_for_user(
         customer_name=(customer_name or user.name).strip(),
         customer_address=final_address,
         status=OrderStatus.place.value,
+        status_updated_at=datetime.now(timezone.utc),
         total_amount=Decimal(str(preview["total_amount"])),
         estimated_delivery_time=preview["estimated_delivery_time"],
         items=order_items,

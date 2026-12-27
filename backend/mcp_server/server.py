@@ -1,4 +1,5 @@
 import json
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -7,7 +8,12 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_mcp_user
 from app.database import get_db
-from app.delivery import normalize_city
+from app.delivery import (
+    CITY_CENTERS,
+    SERVICEABLE_CITIES,
+    estimate_delivery_eta_minutes,
+    normalize_city,
+)
 from app.models import CartItem, Dish, Order, Restaurant, User
 from app.services import (
     add_dish_to_cart,
@@ -16,10 +22,14 @@ from app.services import (
     order_to_out,
     place_order_for_user,
     preview_order_for_user,
+    replace_dish_in_cart,
     remove_dish_from_cart,
+    normalize_allergen,
+    update_cart_item_qty,
 )
 
 router = APIRouter(tags=["MCP"])
+logger = logging.getLogger(__name__)
 
 TOOLS = [
     {
@@ -32,6 +42,10 @@ TOOLS = [
                 "cuisine": {"type": "string", "description": "Optional cuisine filter"},
                 "city": {"type": "string", "description": "Optional delivery city filter"},
                 "min_rating": {"type": "number", "description": "Optional minimum rating (0-5)"},
+                "veg_only": {"type": "boolean", "description": "Only restaurants with a matching vegetarian dish"},
+                "jain_friendly": {"type": "boolean", "description": "Only restaurants with a Jain-friendly vegetarian dish"},
+                "max_price": {"type": "number", "exclusiveMinimum": 0},
+                "max_eta_minutes": {"type": "integer", "minimum": 1, "maximum": 300},
             },
         },
     },
@@ -44,6 +58,28 @@ TOOLS = [
                 "restaurant_id": {"type": "string", "description": "Restaurant ID, e.g. R001"},
             },
             "required": ["restaurant_id"],
+        },
+    },
+    {
+        "name": "search_dishes",
+        "description": (
+            "Search available dishes with cuisine, dietary, Jain, allergen, price, "
+            "prep-time, restaurant, and city filters. Saved user diet and allergens "
+            "are always enforced."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "city": {"type": "string"},
+                "restaurant_id": {"type": "string"},
+                "veg_type": {"type": "string", "enum": ["veg", "nonveg", "egg"]},
+                "jain_friendly": {"type": "boolean"},
+                "exclude_allergen": {"type": "string"},
+                "max_price": {"type": "number", "exclusiveMinimum": 0},
+                "max_prep_minutes": {"type": "integer", "minimum": 1, "maximum": 300},
+                "max_spice_level": {"type": "integer", "minimum": 0, "maximum": 5},
+            },
         },
     },
     {
@@ -93,6 +129,33 @@ TOOLS = [
         },
     },
     {
+        "name": "update_cart_item",
+        "description": "Set the quantity of a dish already in the authenticated user's cart.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dish_id": {"type": "string"},
+                "quantity": {"type": "integer", "minimum": 1, "maximum": 20},
+            },
+            "required": ["dish_id", "quantity"],
+        },
+    },
+    {
+        "name": "replace_cart_item",
+        "description": (
+            "Replace a cart dish with another available dish from the same restaurant. "
+            "The user's saved diet and allergens are enforced by the server."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_dish_id": {"type": "string"},
+                "new_dish_id": {"type": "string"},
+            },
+            "required": ["old_dish_id", "new_dish_id"],
+        },
+    },
+    {
         "name": "preview_order",
         "description": "Validate delivery coverage and preview server-calculated totals and ETA before confirmation.",
         "inputSchema": {
@@ -120,6 +183,12 @@ TOOLS = [
                 "pincode": {"type": "string", "description": "6-digit Indian PIN code"},
                 "country": {"type": "string", "default": "India"},
                 "preview_token": {"type": "string", "description": "Token returned by preview_order"},
+                "confirmation_id": {"type": "string", "description": "Expiring confirmation ID returned by preview_order"},
+                "high_value_confirmed": {
+                    "type": "boolean",
+                    "description": "Set true only after the user separately confirms an order above ₹2,000.",
+                    "default": False,
+                },
             },
             "required": ["address_line", "city", "pincode", "preview_token"],
         },
@@ -153,6 +222,192 @@ TOOLS = [
     },
 ]
 
+_RESTAURANT_OUTPUT = {
+    "type": "object",
+    "properties": {
+        "restaurant_id": {"type": "string"},
+        "name": {"type": "string"},
+        "city": {"type": "string"},
+        "cuisine": {"type": "string"},
+        "rating": {"type": ["number", "null"]},
+        "is_open": {"type": "boolean"},
+        "delivery_eta_minutes": {"type": ["integer", "null"]},
+    },
+    "required": ["restaurant_id", "name", "city", "cuisine", "is_open"],
+}
+_DISH_OUTPUT = {
+    "type": "object",
+    "properties": {
+        "dish_id": {"type": "string"},
+        "name": {"type": "string"},
+        "price": {"type": "number"},
+        "veg_type": {"type": "string"},
+        "jain_friendly": {"type": "boolean"},
+        "allergens": {"type": "array", "items": {"type": "string"}},
+        "prep_minutes": {"type": "integer"},
+        "spice_level": {"type": ["integer", "null"]},
+        "is_available": {"type": "boolean"},
+    },
+    "required": ["dish_id", "name", "price", "veg_type", "jain_friendly", "allergens", "prep_minutes", "spice_level", "is_available"],
+}
+_DISH_SEARCH_OUTPUT = {
+    "type": "object",
+    "properties": {
+        **_DISH_OUTPUT["properties"],
+        "restaurant_id": {"type": "string"},
+        "restaurant_name": {"type": "string"},
+        "city": {"type": "string"},
+        "rating": {"type": ["number", "null"]},
+    },
+    "required": [
+        "dish_id",
+        "name",
+        "restaurant_id",
+        "restaurant_name",
+        "city",
+        "price",
+        "veg_type",
+        "jain_friendly",
+        "allergens",
+        "prep_minutes",
+    ],
+}
+_CART_ITEM_OUTPUT = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "integer"},
+        "dish_id": {"type": "string"},
+        "dish_name": {"type": "string"},
+        "restaurant_id": {"type": "string"},
+        "unit_price": {"type": "number"},
+        "quantity": {"type": "integer"},
+        "line_total": {"type": "number"},
+    },
+    "required": [
+        "id", "dish_id", "dish_name", "restaurant_id", "unit_price",
+        "quantity", "line_total",
+    ],
+}
+_ORDER_ITEM_OUTPUT = {
+    "type": "object",
+    "properties": {
+        "dish_id": {"type": "string"},
+        "dish_name": {"type": "string"},
+        "quantity": {"type": "integer"},
+        "unit_price": {"type": "number"},
+        "line_total": {"type": "number"},
+    },
+    "required": ["dish_id", "dish_name", "quantity", "unit_price", "line_total"],
+}
+_ORDER_OUTPUT = {
+    "type": "object",
+    "properties": {
+        "order_id": {"type": "string"},
+        "user_id": {"type": "integer"},
+        "restaurant_id": {"type": "string"},
+        "customer_name": {"type": "string"},
+        "customer_address": {"type": "string"},
+        "created_at": {"type": "string", "format": "date-time"},
+        "status": {
+            "type": "string",
+            "enum": [
+                "Placed", "Accepted", "Preparing", "Out for Delivery",
+                "Delivered", "Cancelled",
+            ],
+        },
+        "items": {"type": "array", "items": _ORDER_ITEM_OUTPUT},
+        "total_amount": {"type": "number"},
+        "estimated_delivery_time": {"type": ["string", "null"]},
+    },
+    "required": [
+        "order_id", "user_id", "restaurant_id", "customer_name",
+        "customer_address", "created_at", "status", "items", "total_amount",
+    ],
+}
+_CART_OUTPUT = {
+    "type": "object",
+    "properties": {
+        "items": {"type": "array", "items": _CART_ITEM_OUTPUT},
+        "restaurant_id": {"type": ["string", "null"]},
+        "total_items": {"type": "integer"},
+        "subtotal": {"type": "number"},
+        "delivery_fee": {"type": "number"},
+        "total_amount": {"type": "number"},
+    },
+    "required": ["items", "total_items", "subtotal", "delivery_fee", "total_amount"],
+}
+_PREVIEW_OUTPUT = {
+    "type": "object",
+    "properties": {
+        "restaurant_id": {"type": "string"},
+        "address": {
+            "type": "object",
+            "properties": {
+                "address_line": {"type": "string"},
+                "city": {"type": "string"},
+                "pincode": {"type": "string"},
+                "country": {"type": "string"},
+            },
+            "required": ["address_line", "city", "pincode", "country"],
+        },
+        "items": {"type": "array", "items": _ORDER_ITEM_OUTPUT},
+        "subtotal": {"type": "number"},
+        "delivery_fee": {"type": "number"},
+        "total_amount": {"type": "number"},
+        "distance_km": {"type": "number"},
+        "estimated_delivery_time": {"type": "string"},
+        "preview_token": {"type": "string"},
+        "confirmation_id": {"type": "string"},
+    },
+    "required": [
+        "restaurant_id",
+        "address",
+        "items",
+        "subtotal",
+        "delivery_fee",
+        "total_amount",
+        "distance_km",
+        "estimated_delivery_time",
+        "preview_token",
+        "confirmation_id",
+    ],
+}
+_OUTPUT_ITEMS = {
+    "search_restaurants": {"type": "array", "items": _RESTAURANT_OUTPUT},
+    "search_dishes": {"type": "array", "items": _DISH_SEARCH_OUTPUT},
+    "get_menu": {"type": "array", "items": _DISH_OUTPUT},
+    "list_my_orders": {"type": "array", "items": _ORDER_OUTPUT},
+    "get_cart": _CART_OUTPUT,
+    "add_to_cart": _CART_OUTPUT,
+    "remove_from_cart": _CART_OUTPUT,
+    "update_cart_item": _CART_OUTPUT,
+    "replace_cart_item": _CART_OUTPUT,
+    "preview_order": _PREVIEW_OUTPUT,
+    "place_order": _ORDER_OUTPUT,
+    "get_order_status": _ORDER_OUTPUT,
+    "cancel_order": _ORDER_OUTPUT,
+    "find_jain_dish_from_pure_veg_restaurant": {
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "code": {"type": "string"},
+            "dish_name": {"type": "string"},
+            "restaurant_name": {"type": "string"},
+            "city": {"type": "string"},
+            "total_amount": {"type": "number"},
+        },
+    },
+}
+for _tool in TOOLS:
+    _tool["inputSchema"]["additionalProperties"] = False
+    _tool["outputSchema"] = {
+        "type": "object",
+        "properties": {
+            "result": _OUTPUT_ITEMS.get(_tool["name"], {"type": "object"}),
+        },
+        "required": ["result"],
+    }
+
 
 def _extract_bearer_token(request: Request) -> str | None:
     header = request.headers.get("Authorization", "")
@@ -170,9 +425,19 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
         cuisine = args.get("cuisine")
         city = args.get("city")
         min_rating = args.get("min_rating")
+        veg_only = bool(args.get("veg_only")) or current_user.diet_preference in {
+            "veg",
+            "jain",
+        }
+        jain_friendly = bool(args.get("jain_friendly")) or (
+            current_user.diet_preference == "jain"
+        )
+        max_price = args.get("max_price")
+        max_eta_minutes = args.get("max_eta_minutes")
+        city_name = normalize_city(str(city)) if city else None
 
         if city:
-            query = query.filter(Restaurant.city == normalize_city(str(city)))
+            query = query.filter(Restaurant.city == city_name)
         if keyword:
             pattern = f"%{str(keyword).strip()}%"
             query = query.filter(
@@ -183,18 +448,68 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
         if min_rating is not None:
             query = query.filter(Restaurant.rating >= float(min_rating))
 
-        rows = query.order_by(Restaurant.rating.desc()).limit(20).all()
-        return [
-            {
-                "restaurant_id": r.restaurant_id,
-                "name": r.name,
-                "city": r.city,
-                "cuisine": r.cuisine,
-                "rating": r.rating,
-                "is_open": r.is_open,
-            }
-            for r in rows
-        ]
+        restaurants = query.order_by(Restaurant.rating.desc()).limit(50).all()
+        results = []
+        blocked_allergens = {
+            normalize_allergen(value) for value in (current_user.allergens or [])
+        }
+        for restaurant in restaurants:
+            dish_query = db.query(Dish).filter(
+                Dish.restaurant_id == restaurant.restaurant_id,
+                Dish.is_available.is_(True),
+            )
+            if veg_only:
+                dish_query = dish_query.filter(func.lower(Dish.veg_type) == "veg")
+            if jain_friendly:
+                dish_query = dish_query.filter(
+                    func.lower(Dish.veg_type) == "veg",
+                    Dish.jain_friendly.is_(True),
+                )
+            if max_price is not None:
+                dish_query = dish_query.filter(Dish.price <= float(max_price))
+            dishes = dish_query.order_by(Dish.prep_minutes).all()
+            dishes = [
+                dish
+                for dish in dishes
+                if not blocked_allergens.intersection(
+                    normalize_allergen(allergen)
+                    for allergen in (dish.allergens or [])
+                )
+            ]
+            if (veg_only or jain_friendly or max_price is not None) and not dishes:
+                continue
+            eta = None
+            if city_name in CITY_CENTERS and dishes and restaurant.is_open:
+                eta = estimate_delivery_eta_minutes(
+                    restaurant,
+                    min(dish.prep_minutes for dish in dishes),
+                    city_name,
+                )
+            if max_eta_minutes is not None and (
+                eta is None or eta > int(max_eta_minutes)
+            ):
+                continue
+            results.append(
+                {
+                    "restaurant_id": restaurant.restaurant_id,
+                    "name": restaurant.name,
+                    "city": restaurant.city,
+                    "cuisine": restaurant.cuisine,
+                    "rating": restaurant.rating,
+                    "is_open": restaurant.is_open,
+                    "delivery_eta_minutes": eta,
+                }
+            )
+        if max_eta_minutes is not None and city_name not in SERVICEABLE_CITIES:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "CITY_REQUIRED",
+                    "message": "A serviceable city is required to filter by delivery ETA.",
+                    "serviceable_cities": list(SERVICEABLE_CITIES),
+                },
+            )
+        return results
 
     if name == "get_menu":
         restaurant_id = str(args.get("restaurant_id", "")).strip()
@@ -213,10 +528,81 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
                 "price": float(d.price),
                 "veg_type": d.veg_type,
                 "jain_friendly": d.jain_friendly,
+                "allergens": d.allergens or [],
+                "prep_minutes": d.prep_minutes,
                 "is_available": d.is_available,
             }
             for d in dishes
         ]
+
+    if name == "search_dishes":
+        query = db.query(Dish, Restaurant).join(
+            Restaurant, Restaurant.restaurant_id == Dish.restaurant_id
+        ).filter(
+            Dish.is_available.is_(True),
+            Restaurant.is_open.is_(True),
+        )
+        city = args.get("city")
+        if city:
+            query = query.filter(Restaurant.city == normalize_city(str(city)))
+        if args.get("restaurant_id"):
+            query = query.filter(Dish.restaurant_id == str(args["restaurant_id"]))
+        if args.get("query"):
+            query = query.filter(Dish.name.ilike(f"%{str(args['query']).strip()}%"))
+
+        veg_type = args.get("veg_type")
+        profile_diet = current_user.diet_preference or "any"
+        if profile_diet in {"veg", "jain"}:
+            veg_type = "veg"
+        if veg_type:
+            query = query.filter(func.lower(Dish.veg_type) == str(veg_type).casefold())
+        if args.get("jain_friendly") or profile_diet == "jain":
+            query = query.filter(Dish.jain_friendly.is_(True))
+        if args.get("max_price") is not None:
+            query = query.filter(Dish.price <= float(args["max_price"]))
+        elif current_user.default_budget:
+            query = query.filter(Dish.price <= float(current_user.default_budget))
+        if args.get("max_prep_minutes") is not None:
+            query = query.filter(Dish.prep_minutes <= int(args["max_prep_minutes"]))
+        if args.get("max_spice_level") is not None:
+            query = query.filter(
+                Dish.spice_level <= int(args["max_spice_level"])
+            )
+
+        blocked_allergens = {
+            normalize_allergen(value) for value in (current_user.allergens or [])
+        }
+        requested_exclusion = normalize_allergen(
+            str(args.get("exclude_allergen", ""))
+        )
+        if requested_exclusion:
+            blocked_allergens.add(requested_exclusion)
+        matches = []
+        for dish, restaurant in query.order_by(
+            Dish.rating.desc(), Dish.price.asc(), Dish.dish_id
+        ).limit(100).all():
+            dish_allergens = {
+                normalize_allergen(allergen) for allergen in (dish.allergens or [])
+            }
+            if blocked_allergens.intersection(dish_allergens):
+                continue
+            matches.append(
+                {
+                    "dish_id": dish.dish_id,
+                    "name": dish.name,
+                    "restaurant_id": restaurant.restaurant_id,
+                    "restaurant_name": restaurant.name,
+                    "city": restaurant.city,
+                    "price": float(dish.price),
+                    "veg_type": dish.veg_type,
+                    "jain_friendly": dish.jain_friendly,
+                    "allergens": dish.allergens or [],
+                    "prep_minutes": dish.prep_minutes,
+                    "spice_level": dish.spice_level,
+                    "rating": dish.rating,
+                }
+            )
+        return matches
 
     if name == "find_jain_dish_from_pure_veg_restaurant":
         city = normalize_city(str(args.get("city", "")))
@@ -289,6 +675,22 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
         dish_id = str(args.get("dish_id", "")).strip()
         return remove_dish_from_cart(current_user.id, dish_id, db).model_dump(mode="json")
 
+    if name == "update_cart_item":
+        return update_cart_item_qty(
+            current_user.id,
+            str(args.get("dish_id", "")).strip(),
+            int(args.get("quantity", 0)),
+            db,
+        ).model_dump(mode="json")
+
+    if name == "replace_cart_item":
+        return replace_dish_in_cart(
+            current_user.id,
+            str(args.get("old_dish_id", "")).strip(),
+            str(args.get("new_dish_id", "")).strip(),
+            db,
+        ).model_dump(mode="json")
+
     if name == "preview_order":
         preview = preview_order_for_user(
             user=current_user,
@@ -308,7 +710,9 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
             city=args.get("city"),
             pincode=args.get("pincode"),
             country=args.get("country", "India"),
-            preview_token=args.get("preview_token"),
+            preview_token=args.get("preview_token") or args.get("confirmation_id"),
+            confirmation_id=args.get("confirmation_id"),
+            high_value_confirmed=bool(args.get("high_value_confirmed")),
         ).model_dump(mode="json")
 
     if name == "list_my_orders":
@@ -394,11 +798,13 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
         tool_args = params.get("arguments") or {}
         try:
             data = _run_tool(tool_name, tool_args, current_user, db)
+            structured_result = {"result": data}
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
                     "content": [{"type": "text", "text": json.dumps(data, indent=2)}],
+                    "structuredContent": structured_result,
                     "isError": False,
                 },
             }
@@ -420,12 +826,15 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
                     "isError": True,
                 },
             }
-        except Exception as exc:
+        except Exception:
+            logger.exception("MCP tool execution failed: tool=%s", tool_name)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "content": [{"type": "text", "text": f"Tool error: {exc}"}],
+                    "content": [
+                        {"type": "text", "text": "Tool execution failed unexpectedly."}
+                    ],
                     "isError": True,
                 },
             }

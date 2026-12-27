@@ -10,9 +10,9 @@ export default function CartDrawer({
   onPreviewOrder,
   onPlaceOrder,
 }) {
-  const [addressLine, setAddressLine] = useState(deliveryAddress.address_line);
-  const [city, setCity] = useState(deliveryAddress.city);
-  const [pincode, setPincode] = useState(deliveryAddress.pincode);
+  const [addressLine, setAddressLine] = useState(deliveryAddress?.address_line || "");
+  const [city, setCity] = useState(deliveryAddress?.city || "");
+  const [pincode, setPincode] = useState(deliveryAddress?.pincode || "");
   const [preview, setPreview] = useState(null);
   const [previewing, setPreviewing] = useState(false);
   const [placing, setPlacing] = useState(false);
@@ -26,7 +26,14 @@ export default function CartDrawer({
     setPreview(null);
   }, [cartSignature]);
 
-  function deliveryAddress() {
+  useEffect(() => {
+    setAddressLine(deliveryAddress?.address_line || "");
+    setCity(deliveryAddress?.city || "");
+    setPincode(deliveryAddress?.pincode || "");
+    setPreview(null);
+  }, [deliveryAddress]);
+
+  function buildDeliveryAddress() {
     return {
       address_line: addressLine.trim(),
       city: city.trim(),
@@ -41,7 +48,7 @@ export default function CartDrawer({
     setPreviewing(true);
     setCheckoutError("");
     try {
-      const result = await onPreviewOrder(deliveryAddress());
+      const result = await onPreviewOrder(buildDeliveryAddress());
       setPreview(result);
     } catch (err) {
       setPreview(null);
@@ -54,11 +61,24 @@ export default function CartDrawer({
 
   async function handleCheckout() {
     if (busy.current || !preview || cart.items.length === 0) return;
+    const highValueConfirmed = Number(preview.total_amount) > 2000;
+    if (
+      highValueConfirmed &&
+      !window.confirm(
+        `This order total is ₹${Number(preview.total_amount).toFixed(2)}, above ₹2,000. Confirm that you want to continue.`
+      )
+    ) {
+      return;
+    }
     busy.current = true;
     setPlacing(true);
     setCheckoutError("");
     try {
-      await onPlaceOrder(deliveryAddress(), preview.preview_token);
+      await onPlaceOrder(
+        buildDeliveryAddress(),
+        preview.preview_token,
+        highValueConfirmed
+      );
     } catch (err) {
       setCheckoutError(err.message);
       setPreview(null);

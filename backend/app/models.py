@@ -28,6 +28,15 @@ class User(Base):
     default_address: Mapped[str | None] = mapped_column(
         "address", String(500), default=None, nullable=True
     )
+    default_city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    default_pincode: Mapped[str | None] = mapped_column(String(6), nullable=True)
+    diet_preference: Mapped[str] = mapped_column(
+        String(20), default="any", nullable=False
+    )
+    allergens: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    default_budget: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), default=Decimal("2000.00"), nullable=False
+    )
 
     # We only store the SHA-256 hash of the MCP bearer token, never the raw token.
     mcp_token_hash: Mapped[str | None] = mapped_column(
@@ -151,6 +160,9 @@ class Order(Base):
     customer_address: Mapped[str] = mapped_column(String(500), nullable=False)
     status: Mapped[str] = mapped_column(
         String(30), default="Placed", nullable=False, index=True
+    )
+    status_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     total_amount: Mapped[Decimal] = mapped_column(
         Numeric(10, 2), default=Decimal("0.00"), nullable=False

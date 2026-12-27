@@ -12,9 +12,17 @@ from app.auth import (
     user_to_out,
     verify_password,
 )
+from app.delivery import normalize_delivery_address
 from app.database import get_db
 from app.models import AuthToken, User
-from app.schemas import AuthOut, LoginIn, McpTokenOut, RegisterIn, UserOut
+from app.schemas import (
+    AuthOut,
+    LoginIn,
+    McpTokenOut,
+    ProfileUpdateIn,
+    RegisterIn,
+    UserOut,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["Auth"])
 
@@ -85,6 +93,46 @@ def logout(
 
 @router.get("/me", response_model=UserOut)
 def get_me(current_user: User = Depends(get_current_user)):
+    return user_to_out(current_user)
+
+
+@router.patch("/me", response_model=UserOut)
+def update_me(
+    payload: ProfileUpdateIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    updates = payload.model_dump(exclude_unset=True)
+    address_fields = {"address", "city", "pincode"}
+    if address_fields.intersection(updates):
+        address_values = {
+            "address": updates.get("address", current_user.default_address),
+            "city": updates.get("city", current_user.default_city),
+            "pincode": updates.get("pincode", current_user.default_pincode),
+        }
+        if not any(address_values.values()):
+            current_user.default_address = None
+            current_user.default_city = None
+            current_user.default_pincode = None
+        else:
+            address = normalize_delivery_address(
+                address_values["address"],
+                address_values["city"],
+                address_values["pincode"],
+            )
+            current_user.default_address = address["address_line"]
+            current_user.default_city = address["city"]
+            current_user.default_pincode = address["pincode"]
+
+    if "diet_preference" in updates and updates["diet_preference"] is not None:
+        current_user.diet_preference = updates["diet_preference"]
+    if "allergens" in updates and updates["allergens"] is not None:
+        current_user.allergens = updates["allergens"]
+    if "default_budget" in updates and updates["default_budget"] is not None:
+        current_user.default_budget = updates["default_budget"]
+
+    db.commit()
+    db.refresh(current_user)
     return user_to_out(current_user)
 
 

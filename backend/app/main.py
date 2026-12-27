@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -5,6 +6,8 @@ from sqlalchemy.orm import Session
 
 from app import models
 from app.agent import close_checkpointer_pool, setup_checkpointer
+from app.migrations import ensure_compatibility_columns
+from app.simulator import run_order_simulator
 from app.database import (
     Base,
     DATABASE_URL,
@@ -24,6 +27,7 @@ async def lifespan(app: FastAPI):
     direct_engine = get_direct_engine()
     try:
         Base.metadata.create_all(bind=direct_engine)
+        ensure_compatibility_columns(direct_engine)
         with Session(bind=direct_engine) as seed_session:
             seed_database(seed_session)
     finally:
@@ -32,10 +36,17 @@ async def lifespan(app: FastAPI):
     if DATABASE_URL and is_postgres_url(DATABASE_URL):
         await setup_checkpointer()
 
-    yield
-
-    await close_checkpointer_pool()
-    engine.dispose()
+    simulator_task = asyncio.create_task(run_order_simulator())
+    try:
+        yield
+    finally:
+        simulator_task.cancel()
+        try:
+            await simulator_task
+        except asyncio.CancelledError:
+            pass
+        await close_checkpointer_pool()
+        engine.dispose()
 
 
 app = FastAPI(title="Twiggy Genie API", version="1.0.0", lifespan=lifespan)

@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import Enum
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # ---------- Auth ----------
@@ -23,9 +23,33 @@ class UserOut(BaseModel):
     name: str
     email: str
     address: str | None = None
+    city: str | None = None
+    pincode: str | None = None
+    diet_preference: str
+    allergens: list[str]
+    default_budget: float
     has_mcp_token: bool
     mcp_token_created_at: datetime | None = None
     created_at: datetime
+
+
+class ProfileUpdateIn(BaseModel):
+    address: str | None = Field(default=None, max_length=500)
+    city: str | None = Field(default=None, max_length=100)
+    pincode: str | None = Field(default=None, min_length=6, max_length=6)
+    diet_preference: str | None = Field(default=None, pattern="^(any|veg|non_veg|jain)$")
+    allergens: list[str] | None = Field(default=None, max_length=30)
+    default_budget: float | None = Field(default=None, gt=0, le=100000)
+
+    @field_validator("allergens")
+    @classmethod
+    def normalize_allergens(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        normalized = list(dict.fromkeys(value.strip().casefold() for value in values if value.strip()))
+        if any(len(value) > 50 for value in normalized):
+            raise ValueError("Allergen names must be 50 characters or fewer.")
+        return normalized
 
 
 class AuthOut(BaseModel):
@@ -53,6 +77,7 @@ class RestaurantOut(BaseModel):
     description: str = ""
     rating: float | None = None
     is_open: bool
+    delivery_eta_minutes: int | None = None
 
 
 class DishOut(BaseModel):
@@ -63,6 +88,7 @@ class DishOut(BaseModel):
     name: str
     price: float
     prep_minutes: int
+    spice_level: int | None = None
     veg_type: str
     jain_friendly: bool
     allergens: list[str]
@@ -149,11 +175,14 @@ class OrderPreviewOut(BaseModel):
     distance_km: float
     estimated_delivery_time: str
     preview_token: str
+    confirmation_id: str
 
 
 class OrderCreate(DeliveryAddressIn):
     # A signed server preview is required so changed carts/addresses must be reviewed again.
     preview_token: str | None = Field(default=None, min_length=1)
+    confirmation_id: str | None = Field(default=None, min_length=1)
+    high_value_confirmed: bool = False
     customer_name: str | None = Field(default=None, max_length=100)
 
 

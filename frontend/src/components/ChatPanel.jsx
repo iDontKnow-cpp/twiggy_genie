@@ -303,6 +303,20 @@ export default function ChatPanel({
 
   async function handleDecision(approved) {
     if (!threadId || !mcpToken) return false;
+    if (
+      approved &&
+      pendingApproval?.action === "place_order" &&
+      Number(pendingApproval.total_amount || 0) > 2000 &&
+      !window.confirm(
+        `This order total is ₹${Number(pendingApproval.total_amount).toFixed(2)}, above ₹2,000. Confirm that you want to continue.`
+      )
+    ) {
+      return false;
+    }
+    const highValueConfirmed =
+      approved &&
+      pendingApproval?.action === "place_order" &&
+      Number(pendingApproval.total_amount || 0) > 2000;
     setError("");
     setErrorDiagnostics("");
     setLoading(true);
@@ -312,7 +326,8 @@ export default function ChatPanel({
         threadId,
         approved,
         mcpToken,
-        pendingApproval?.preview_token
+        pendingApproval?.preview_token,
+        highValueConfirmed
       );
       setPendingApproval(null);
       setMessages((prev) => [
@@ -417,18 +432,27 @@ export default function ChatPanel({
 
         <div className="genie-delivery-address">
           <span>
-            <strong>Delivering to:</strong>{" "}
-            {deliveryAddress.address_line}, {deliveryAddress.city} {deliveryAddress.pincode}
+            {deliveryAddress ? (
+              <>
+                <strong>Delivering to:</strong>{" "}
+                {deliveryAddress.address_line}, {deliveryAddress.city}{" "}
+                {deliveryAddress.pincode}
+              </>
+            ) : (
+              "Delivery address is collected at checkout."
+            )}
           </span>
-          <button
-            type="button"
-            className="btn-text"
-            onClick={onChangeAddress}
-            disabled={Boolean(pendingApproval)}
-            title={pendingApproval ? "Reject the order confirmation to change address" : ""}
-          >
-            Change address
-          </button>
+          {deliveryAddress && (
+            <button
+              type="button"
+              className="btn-text"
+              onClick={onChangeAddress}
+              disabled={Boolean(pendingApproval)}
+              title={pendingApproval ? "Reject the order confirmation to change address" : ""}
+            >
+              Change address
+            </button>
+          )}
         </div>
 
         {/* Non-blocking warning if Hindi TTS voice pack is missing */}
@@ -522,6 +546,11 @@ export default function ChatPanel({
             <p className="muted small">
               Please confirm before any changes are written to the database.
             </p>
+            {pendingApproval.high_value_warning && (
+              <div className="banner warning" role="alert">
+                {pendingApproval.high_value_warning}
+              </div>
+            )}
 
             {pendingApproval.items && pendingApproval.items.length > 0 && (
               <ul className="order-items">

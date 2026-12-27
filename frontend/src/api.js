@@ -85,6 +85,13 @@ export function fetchMe() {
   return request("/api/auth/me");
 }
 
+export function updateProfile(payload) {
+  return request("/api/auth/me", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function fetchMcpToken() {
   return request("/api/auth/mcp-token");
 }
@@ -150,10 +157,14 @@ export function previewOrder(deliveryAddress) {
   });
 }
 
-export function placeOrder(deliveryAddress, previewToken) {
+export function placeOrder(deliveryAddress, previewToken, highValueConfirmed = false) {
   return request("/api/orders", {
     method: "POST",
-    body: JSON.stringify({ ...deliveryAddress, preview_token: previewToken }),
+    body: JSON.stringify({
+      ...deliveryAddress,
+      preview_token: previewToken,
+      high_value_confirmed: highValueConfirmed,
+    }),
   });
 }
 
@@ -186,7 +197,13 @@ export function sendChatMessage(
   });
 }
 
-export function sendChatApproval(threadId, approved, mcpToken, previewToken) {
+export function sendChatApproval(
+  threadId,
+  approved,
+  mcpToken,
+  previewToken,
+  highValueConfirmed = false
+) {
   return request("/api/chat/approve", {
     method: "POST",
     body: JSON.stringify({
@@ -194,6 +211,7 @@ export function sendChatApproval(threadId, approved, mcpToken, previewToken) {
       approved,
       mcp_token: mcpToken,
       preview_token: previewToken,
+      high_value_confirmed: highValueConfirmed,
     }),
   });
 }

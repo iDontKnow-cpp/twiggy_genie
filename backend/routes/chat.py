@@ -161,11 +161,20 @@ def _validated_selected_restaurant(
     }
 
 
+def _agent_user_preferences(current_user: User) -> dict[str, Any]:
+    return {
+        "diet_preference": current_user.diet_preference,
+        "allergens": list(current_user.allergens or []),
+        "default_budget": float(current_user.default_budget or 2000),
+    }
+
+
 class ApprovalRequest(BaseModel):
     thread_id: str = Field(..., min_length=1)
     approved: bool
     mcp_token: str = Field(..., min_length=1, description="User's MCP bearer token")
     preview_token: str | None = Field(default=None, min_length=1)
+    high_value_confirmed: bool = False
 
 
 def format_sse(event_name: str, data: dict) -> str:
@@ -215,6 +224,7 @@ async def chat(
         preferred_lang=payload.preferred_lang,
         delivery_address=delivery_address,
         selected_restaurant=selected_restaurant,
+        user_preferences=_agent_user_preferences(current_user),
     )
 
 
@@ -265,6 +275,7 @@ async def chat_stream(
                     preferred_lang=payload.preferred_lang,
                     delivery_address=delivery_address,
                     selected_restaurant=selected_restaurant,
+                    user_preferences=_agent_user_preferences(current_user),
                 ):
                     await event_queue.put(("event", item))
             except Exception as error:
@@ -336,4 +347,5 @@ async def approve_action(
         approved=payload.approved,
         mcp_token=payload.mcp_token,
         preview_token=payload.preview_token,
+        high_value_confirmed=payload.high_value_confirmed,
     )
