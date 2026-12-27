@@ -37,7 +37,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 # Direct Postgres URL for one-time checkpointer.setup() DDL; falls back to DATABASE_URL
 DIRECT_DATABASE_URL = os.getenv("DIRECT_DATABASE_URL") or DATABASE_URL
 MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://twiggy-backend-svc:8000/mcp")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_REQUEST_TIMEOUT_SECONDS = 60
 MCP_REQUEST_TIMEOUT_SECONDS = 12
 MCP_INITIALIZE_TIMEOUT_SECONDS = 8
