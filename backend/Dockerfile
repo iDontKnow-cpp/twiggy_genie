@@ -4,7 +4,7 @@ FROM python:3.11-slim AS builder
 
 WORKDIR /build
 
-COPY requirements.txt .
+COPY backend/mcp_server/requirements.txt .
 RUN python -m pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 
@@ -16,9 +16,18 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app/backend
 
+RUN groupadd -r app && useradd -r -g app -d /app app \
+    && chown app:app /app /app/backend
+
 COPY --from=builder /install /usr/local
-COPY backend/ /app/backend/
+COPY --chown=app:app backend/mcp_server/ /app/backend/mcp_server/
 
-EXPOSE 8000
+# Uncomment any of these if mcp_server/server.py imports app modules or reads datasets:
+# COPY --chown=app:app backend/app/ /app/backend/app/
+# COPY --chown=app:app backend/datasets/ /app/backend/datasets/
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+USER app
+
+EXPOSE 8001
+
+CMD ["python", "-c", "from fastapi import FastAPI; import uvicorn; from mcp_server.server import router; app = FastAPI(title='Twiggy Genie MCP'); app.include_router(router); uvicorn.run(app, host='0.0.0.0', port=8001)"]
