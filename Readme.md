@@ -9,9 +9,10 @@ It supports **English**, **Romanized Hinglish**, and **Devanagari Hindi** across
 ## Features
 
 - **Auth & Per-User Ownership**: Register, login, logout, and `/api/auth/me` with PBKDF2-SHA256 password hashing and database-backed bearer tokens.
-- **Per-User MCP Bearer Tokens**: Generate and revoke MCP tokens from Settings. Only the **SHA-256 hash** is stored in PostgreSQL — the raw token is shown once.
+- **Per-User MCP Bearer Tokens**: Provisioned automatically at registration and reused at login. Only the **SHA-256 hash** is stored in PostgreSQL; users do not generate, copy, or paste tokens.
 - **Restaurants, Cart & Orders CRUD**:
-  - Search restaurants by name or cuisine and inspect menus.
+  - Require login/register and a validated delivery address before browsing; restaurant listings are filtered to the entered city.
+  - Search available restaurants by name or cuisine and inspect menus. Exact duplicate dish rows are omitted from menus; similarly named variants remain separate with option labels and prep times.
   - Add, update, remove, and clear cart items with **server-calculated totals** (delivery fee: ₹40 when non-empty; client prices are never accepted).
   - Preview checkout with validated India address fields, city/PIN delivery checks, server-calculated totals, and a signed snapshot revalidated at confirmation.
   - List user orders, fetch single orders, and cancel pending (`Placed`) orders with strict ownership checks.
@@ -124,10 +125,10 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Start FastAPI (from the project root, with both `.` and `backend` on `PYTHONPATH` because `backend/app/main.py` imports both `app.*`/`routes.*` and `backend.mcp_server.server`):
+Start FastAPI from the repository root:
 
 ```bash
-PYTHONPATH=.:backend .venv/bin/uvicorn app.main:app --reload --port 8000
+python -m uvicorn app.main:app --app-dir backend --reload --port 8000
 ```
 
 On startup, SQLAlchemy creates missing tables from the current models, then the catalog CSVs are upserted. The table definitions in `backend/app/models.py` include the required restaurant, dish, and nullable auth columns, so a fresh database is created with the full current schema—there is no separate migration or runtime `ALTER TABLE` step. `create_all` does not modify tables that already exist; use a fresh, empty database for this version. Restaurant location/city and dish prep time are loaded from their actual CSV fields; restaurant `prep_minutes` and `distance_km` are not assumed.
@@ -140,10 +141,10 @@ Delivery ETA is simulated from restaurant coordinates to a representative city-c
 ```bash
 cd frontend
 npm install
-VITE_API_PROXY_TARGET=http://127.0.0.1:8000 npm run dev
+npm run dev
 ```
 
-Open `http://localhost:5173`. For local development, Vite proxies `/api` and `/mcp` to the configured `VITE_API_PROXY_TARGET`. The deployed frontend uses same-origin relative paths and can sit behind a Cloudflare Tunnel without browser-side localhost URLs.
+Open `http://localhost:5173`. In development, Vite proxies `/api` and `/mcp` to `http://127.0.0.1:8000` by default; set `VITE_API_PROXY_TARGET` only if the backend listens elsewhere. The deployed frontend uses same-origin relative paths and can sit behind a Cloudflare Tunnel without browser-side localhost URLs.
 
 To create a production build:
 
@@ -152,12 +153,9 @@ cd frontend
 npm run build
 ```
 
-### 3. Generate Your MCP Bearer Token
+### 3. Automatic Genie Chat Connection
 
-1. Click **Login / Register** in the UI and create an account.
-2. Open **Settings** and click **Generate MCP Token**.
-3. Copy the `twg_...` token immediately (only its SHA-256 hash is stored in Postgres).
-4. Paste it into the **MCP Bearer Token** field in the **Genie Chat** tab.
+Register or log in; the backend provisions the account's MCP token automatically and the UI passes it to Genie Chat. No Settings action or token copy/paste is required. Configure a strong `MCP_TOKEN_SECRET` and keep it unchanged across restarts and all backend instances; it falls back to `ORDER_SNAPSHOT_SECRET` and then `DATABASE_URL` if unset. Only a SHA-256 hash of each token is stored in the user row.
 
 ---
 
@@ -172,9 +170,9 @@ npm run build
 | Auth | `POST` | `/api/auth/login` | None | Login & return bearer token |
 | Auth | `POST` | `/api/auth/logout` | Bearer | Revoke current login token |
 | Auth | `GET` | `/api/auth/me` | Bearer | Get current user profile |
-| Auth | `POST` | `/api/auth/mcp-token` | Bearer | Generate/replace MCP bearer token |
+| Auth | `GET` | `/api/auth/mcp-token` | Bearer | Retrieve/provision current MCP bearer token for the authenticated app session |
 | Auth | `DELETE` | `/api/auth/mcp-token` | Bearer | Revoke MCP bearer token |
-| Restaurants | `GET` | `/api/restaurants?q=&cuisine=` | None | Search/list restaurants |
+| Restaurants | `GET` | `/api/restaurants?q=&cuisine=&address_line=&city=&pincode=` | None | Search serviceable restaurants in the validated delivery city |
 | Restaurants | `GET` | `/api/restaurants/{restaurant_id}/menu` | None | Get restaurant dishes |
 | Cart | `GET` | `/api/cart` | Bearer | View cart with server totals |
 | Cart | `POST` | `/api/cart/items` | Bearer | Add dish (`dish_id`, `quantity`) |
@@ -206,7 +204,7 @@ SSE events emitted: `meta`, `token`, `tool_start`, `tool_end`, `approval_require
 
 ### MCP Tools (`POST /mcp`, Streamable HTTP)
 
-Checkout is a two-step operation: call `POST /api/orders/preview` with `address_line`, `city`, `pincode`, and `country`, then confirm with the same fields and returned `preview_token` at `POST /api/orders`. The server rejects unsupported/out-of-city deliveries and returns `CONFIRMATION_STALE` if cart items, prices, address, restaurant availability, or ETA inputs changed after preview.
+After login, the UI asks for the destination's `address_line`, `city`, and `pincode`, and shows all serviceable cities. Users ordering for friends can choose the friend's city and enter that recipient's address. The restaurant catalog validates these fields and only returns restaurants in the serviceable destination city. Checkout is a two-step operation: call `POST /api/orders/preview` with the same address and `country`, then confirm with the returned `preview_token` at `POST /api/orders`. The server rejects unsupported/out-of-city deliveries and returns `CONFIRMATION_STALE` if cart items, prices, address, restaurant availability, or ETA inputs changed after preview.
 
 Authenticated via `Authorization: Bearer twg_...` (SHA-256 hash lookup):
 

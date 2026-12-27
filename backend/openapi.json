@@ -138,13 +138,13 @@
       }
     },
     "/api/auth/mcp-token": {
-      "post": {
+      "get": {
         "tags": [
           "Auth"
         ],
-        "summary": "Generate Mcp Token",
-        "description": "Create (or replace) the user's MCP bearer token. Only its SHA-256 hash is saved.",
-        "operationId": "generate_mcp_token_api_auth_mcp_token_post",
+        "summary": "Get Mcp Token",
+        "description": "Return the account's automatically provisioned MCP bearer token.",
+        "operationId": "get_mcp_token_api_auth_mcp_token_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -230,6 +230,57 @@
               "title": "Cuisine"
             },
             "description": "Filter by cuisine"
+          },
+          {
+            "name": "address_line",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 500
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Address Line"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 100
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "City"
+            }
+          },
+          {
+            "name": "pincode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 20
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pincode"
+            }
           }
         ],
         "responses": {
@@ -946,6 +997,10 @@
             "title": "Token Type",
             "default": "bearer"
           },
+          "mcp_token": {
+            "type": "string",
+            "title": "Mcp Token"
+          },
           "user": {
             "$ref": "#/components/schemas/UserOut"
           }
@@ -953,6 +1008,7 @@
         "type": "object",
         "required": [
           "access_token",
+          "mcp_token",
           "user"
         ],
         "title": "AuthOut"
@@ -1148,6 +1204,10 @@
             "type": "number",
             "title": "Price"
           },
+          "prep_minutes": {
+            "type": "integer",
+            "title": "Prep Minutes"
+          },
           "veg_type": {
             "type": "string",
             "title": "Veg Type"
@@ -1174,6 +1234,7 @@
           "restaurant_id",
           "name",
           "price",
+          "prep_minutes",
           "veg_type",
           "jain_friendly",
           "allergens",
@@ -1230,7 +1291,7 @@
           "note": {
             "type": "string",
             "title": "Note",
-            "default": "Copy this token now. Only its SHA-256 hash is stored, so it will not be shown again."
+            "default": "Provisioned automatically for this account; only its hash is stored."
           }
         },
         "type": "object",

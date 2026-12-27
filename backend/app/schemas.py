@@ -31,13 +31,14 @@ class UserOut(BaseModel):
 class AuthOut(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    mcp_token: str
     user: UserOut
 
 
 class McpTokenOut(BaseModel):
     token: str
     created_at: datetime
-    note: str = "Copy this token now. Only its SHA-256 hash is stored, so it will not be shown again."
+    note: str = "Provisioned automatically for this account; only its hash is stored."
 
 
 # ---------- Restaurants & Dishes ----------
@@ -61,6 +62,7 @@ class DishOut(BaseModel):
     restaurant_id: str
     name: str
     price: float
+    prep_minutes: int
     veg_type: str
     jain_friendly: bool
     allergens: list[str]

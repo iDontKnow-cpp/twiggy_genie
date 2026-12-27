@@ -12,8 +12,8 @@ from app.database import (
     get_direct_engine,
     is_postgres_url,
 )
-from backend.mcp_server import server as mcp_server
-from backend.seed import seed_database
+from mcp_server import server as mcp_server
+from seed import seed_database
 from routes import auth, cart, chat, orders, restaurants
 
 

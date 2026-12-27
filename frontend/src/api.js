@@ -34,7 +34,14 @@ async function request(path, options = {}) {
   let data = null;
   const text = await response.text();
   if (text) {
-    data = JSON.parse(text);
+    try {
+      data = JSON.parse(text);
+    } catch {
+      const contentType = response.headers.get("content-type") || "unknown";
+      throw new Error(
+        `The API returned a non-JSON response (${contentType}). Check that the backend is running and the Vite API proxy target is correct.`
+      );
+    }
   }
 
   if (!response.ok) {
@@ -43,7 +50,12 @@ async function request(path, options = {}) {
       detail && typeof detail === "object"
         ? detail.message || detail.code || `Request failed (${response.status})`
         : detail || `Request failed (${response.status})`;
-    throw new Error(message);
+    const error = new Error(message);
+    if (detail && typeof detail === "object") {
+      error.code = detail.code;
+      error.serviceableCities = detail.serviceable_cities || [];
+    }
+    throw error;
   }
 
   return data;
@@ -73,8 +85,8 @@ export function fetchMe() {
   return request("/api/auth/me");
 }
 
-export function generateMcpToken() {
-  return request("/api/auth/mcp-token", { method: "POST" });
+export function fetchMcpToken() {
+  return request("/api/auth/mcp-token");
 }
 
 export function revokeMcpToken() {
@@ -83,9 +95,16 @@ export function revokeMcpToken() {
 
 // ---------- Restaurants ----------
 
-export function fetchRestaurants(query = "") {
-  const params = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
-  return request(`/api/restaurants${params}`);
+export function fetchRestaurants(query = "", address = null) {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set("q", query.trim());
+  if (address) {
+    params.set("address_line", address.address_line);
+    params.set("city", address.city);
+    params.set("pincode", address.pincode);
+  }
+  const search = params.size ? `?${params.toString()}` : "";
+  return request(`/api/restaurants${search}`);
 }
 
 export function fetchMenu(restaurantId) {

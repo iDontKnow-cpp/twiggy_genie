@@ -1,11 +1,10 @@
-from datetime import datetime, timezone
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.auth import (
     bearer_scheme,
+    ensure_mcp_token,
     generate_token,
     get_current_user,
     hash_password,
@@ -39,12 +38,13 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
     db.add(user)
     db.commit()
     db.refresh(user)
+    mcp_token, _ = ensure_mcp_token(user, db)
 
     raw_token = generate_token()
     db.add(AuthToken(user_id=user.id, token_hash=hash_token(raw_token)))
     db.commit()
 
-    return AuthOut(access_token=raw_token, user=user_to_out(user))
+    return AuthOut(access_token=raw_token, mcp_token=mcp_token, user=user_to_out(user))
 
 
 @router.post("/login", response_model=AuthOut)
@@ -62,10 +62,11 @@ def login(payload: LoginIn, db: Session = Depends(get_db)):
         )
 
     raw_token = generate_token()
+    mcp_token, _ = ensure_mcp_token(user, db)
     db.add(AuthToken(user_id=user.id, token_hash=hash_token(raw_token)))
     db.commit()
 
-    return AuthOut(access_token=raw_token, user=user_to_out(user))
+    return AuthOut(access_token=raw_token, mcp_token=mcp_token, user=user_to_out(user))
 
 
 @router.post("/logout")
@@ -87,20 +88,14 @@ def get_me(current_user: User = Depends(get_current_user)):
     return user_to_out(current_user)
 
 
-@router.post("/mcp-token", response_model=McpTokenOut)
-def generate_mcp_token(
+@router.get("/mcp-token", response_model=McpTokenOut)
+def get_mcp_token(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Create (or replace) the user's MCP bearer token. Only its SHA-256 hash is saved."""
-    raw_token = f"twg_{generate_token()}"
-    now = datetime.now(timezone.utc)
-
-    current_user.mcp_token_hash = hash_token(raw_token)
-    current_user.mcp_token_created_at = now
-    db.commit()
-
-    return McpTokenOut(token=raw_token, created_at=now)
+    """Return the account's automatically provisioned MCP bearer token."""
+    token, created_at = ensure_mcp_token(current_user, db)
+    return McpTokenOut(token=token, created_at=created_at)
 
 
 @router.delete("/mcp-token")

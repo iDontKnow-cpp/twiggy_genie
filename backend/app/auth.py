@@ -1,6 +1,9 @@
+import base64
 import hashlib
 import hmac
+import os
 import secrets
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -41,6 +44,47 @@ def generate_token() -> str:
 def hash_token(token: str) -> str:
     """Return the SHA-256 hex hash of a bearer token."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def ensure_mcp_token(user: User, db: Session) -> tuple[str, datetime]:
+    """Provision a stable, per-user MCP token while storing only its hash."""
+    secret = (
+        os.getenv("MCP_TOKEN_SECRET")
+        or os.getenv("ORDER_SNAPSHOT_SECRET")
+        or os.getenv("DATABASE_URL")
+    )
+    if not secret:
+        raise RuntimeError("MCP_TOKEN_SECRET must be configured.")
+
+    issued_at = user.mcp_token_created_at or datetime.now(timezone.utc)
+    if issued_at.tzinfo is None:
+        issued_at = issued_at.replace(tzinfo=timezone.utc)
+    else:
+        issued_at = issued_at.astimezone(timezone.utc)
+
+    def derive_token(timestamp: datetime) -> str:
+        message = f"{user.id}:{timestamp.isoformat(timespec='microseconds')}"
+        signature = hmac.new(
+            secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256
+        ).digest()
+        return "twg_" + base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+
+    token = derive_token(issued_at)
+    if user.mcp_token_hash != hash_token(token):
+        if user.mcp_token_hash is not None:
+            issued_at = datetime.now(timezone.utc)
+            previous_issue = user.mcp_token_created_at
+            if previous_issue is not None:
+                if previous_issue.tzinfo is None:
+                    previous_issue = previous_issue.replace(tzinfo=timezone.utc)
+                else:
+                    previous_issue = previous_issue.astimezone(timezone.utc)
+                issued_at = max(issued_at, previous_issue + timedelta(microseconds=1))
+            token = derive_token(issued_at)
+        user.mcp_token_hash = hash_token(token)
+        user.mcp_token_created_at = issued_at
+        db.commit()
+    return token, issued_at
 
 
 def user_to_out(user: User) -> UserOut:

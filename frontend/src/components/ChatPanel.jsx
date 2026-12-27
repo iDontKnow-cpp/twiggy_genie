@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { sendChatApproval, streamChatMessage } from "../api.js";
 import { useSpeechOutput } from "../hooks/useSpeechOutput.js";
 import { useVoiceInput } from "../hooks/useVoiceInput.js";
@@ -10,7 +10,61 @@ function hasDevanagari(text) {
   return DEVANAGARI_RE.test(text || "");
 }
 
+function describeChatError(error) {
+  if (/API_KEY_INVALID|API key not valid/i.test(error)) {
+    const model = error.match(/Error calling model ['"]([^'"]+)['"]/i)?.[1];
+    const status = error.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
+    return {
+      title: "Genie couldn't connect to its AI provider.",
+      message: "The configured Google AI API key was rejected.",
+      action: "Check GOOGLE_API_KEY in the backend environment, then restart the backend.",
+      technicalDetails: [
+        "Google Generative Language API",
+        status ? `HTTP ${status}` : null,
+        "API_KEY_INVALID",
+        model ? `Model: ${model}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    };
+  }
+
+  const status = error.match(/\bHTTP\s+(\d{3})\b/i)?.[1];
+  const code = error.match(
+    /\b(RESOURCE_EXHAUSTED|PERMISSION_DENIED|NOT_FOUND|UNAUTHENTICATED|INTERNAL)\b/i
+  )?.[1];
+  return {
+    title: "Genie couldn't complete that request.",
+    message: "Please try again. If the problem continues, review the technical details.",
+    action: "",
+    technicalDetails: [
+      status ? `HTTP ${status}` : null,
+      code ? code.toUpperCase() : null,
+      "Check backend logs for the full diagnostic.",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+
+function describeToolActivity(tool) {
+  const activityByTool = {
+    search_restaurants: "Searching restaurants for a good match...",
+    get_menu: "Checking the restaurant menu...",
+    get_cart: "Checking your live cart...",
+    add_to_cart: "Adding that dish to your cart...",
+    remove_from_cart: "Updating your cart...",
+    preview_order: "Checking delivery and calculating your order total...",
+    place_order: "Placing your confirmed order...",
+    list_my_orders: "Fetching your orders...",
+    get_order_status: "Checking your order status...",
+    cancel_order: "Cancelling your confirmed order...",
+  };
+  return activityByTool[tool] || "Working on your request...";
+}
+
 export default function ChatPanel({
+  mcpToken,
   cart,
   onUpdateQty,
   onRemove,
@@ -18,15 +72,23 @@ export default function ChatPanel({
   onRefreshCart,
   onOrderChanged,
 }) {
-  const [mcpToken, setMcpToken] = useState("");
   const [input, setInput] = useState("");
   const [threadId, setThreadId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [toolStatuses, setToolStatuses] = useState([]);
+  const [activityText, setActivityText] = useState("");
   const [pendingApproval, setPendingApproval] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [lastFailedPrompt, setLastFailedPrompt] = useState("");
+  const threadEndRef = useRef(null);
+
+  useEffect(() => {
+    if (messages.length > 0) {
+      const thread = threadEndRef.current?.parentElement;
+      if (thread) thread.scrollTop = thread.scrollHeight;
+    }
+  }, [messages]);
 
   // Voice input / output state (English, Hinglish, and Hindi)
   const [voiceLang, setVoiceLang] = useState("en-IN");
@@ -64,8 +126,8 @@ export default function ChatPanel({
 
   async function sendPrompt(promptText) {
     if (!promptText.trim()) return;
-    if (!mcpToken.trim()) {
-      setError("Paste your MCP bearer token from Settings first.");
+    if (!mcpToken) {
+      setError("Your secure assistant connection is not ready. Please sign in again.");
       return;
     }
 
@@ -78,6 +140,7 @@ export default function ChatPanel({
     setError("");
     setLastFailedPrompt("");
     setToolStatuses([]);
+    setActivityText("Getting Genie ready to help...");
     setLoading(true);
     clearVoiceError();
 
@@ -96,11 +159,13 @@ export default function ChatPanel({
     try {
       await streamChatMessage(
         promptText,
-        mcpToken.trim(),
+        mcpToken,
         threadId,
         (event, data) => {
           if (event === "meta") {
             setThreadId(data.thread_id);
+          } else if (event === "activity") {
+            setActivityText(data.message || "Working on your request...");
           } else if (event === "token") {
             streamedText += data.text || "";
             setMessages((prev) => {
@@ -112,8 +177,14 @@ export default function ChatPanel({
               return copy;
             });
           } else if (event === "tool_start") {
+            setActivityText(describeToolActivity(data.tool));
             setToolStatuses((prev) => [...prev, { tool: data.tool, state: "running" }]);
           } else if (event === "tool_end") {
+            setActivityText(
+              data.ok
+                ? "Got it. Putting together your response..."
+                : "A step ran into a problem. Preparing an update..."
+            );
             setToolStatuses((prev) =>
               prev.map((item) =>
                 item.tool === data.tool && item.state === "running"
@@ -127,6 +198,7 @@ export default function ChatPanel({
             }
           } else if (event === "approval_required") {
             pausedForApproval = true;
+            setActivityText("");
             setPendingApproval(data.confirmation);
             // Remove empty assistant placeholder while waiting for Approve / Reject
             setMessages((prev) => {
@@ -137,6 +209,7 @@ export default function ChatPanel({
               return prev;
             });
           } else if (event === "done") {
+            setActivityText("");
             doneReply = data.reply || "";
             setMessages((prev) => {
               const copy = [...prev];
@@ -168,6 +241,7 @@ export default function ChatPanel({
       setError(err.message);
       setLastFailedPrompt(promptText);
     } finally {
+      setActivityText("");
       setLoading(false);
     }
   }
@@ -189,7 +263,7 @@ export default function ChatPanel({
   }
 
   async function handleDecision(approved) {
-    if (!threadId || !mcpToken.trim()) return;
+    if (!threadId || !mcpToken) return;
     setError("");
     setLoading(true);
 
@@ -197,7 +271,7 @@ export default function ChatPanel({
       const data = await sendChatApproval(
         threadId,
         approved,
-        mcpToken.trim(),
+        mcpToken,
         pendingApproval?.preview_token
       );
       setPendingApproval(null);
@@ -233,12 +307,19 @@ export default function ChatPanel({
     return "Type in English, Hinglish, or Hindi...";
   }
 
+  const errorDescription = error ? describeChatError(error) : null;
+
   return (
-    <div className="split-layout">
-      {/* Left column: Streaming Chat */}
-      <section className="panel chat-column">
-        <div className="panel-header">
-          <h2>Twiggy Genie Chat</h2>
+    <div className="split-layout genie-workspace">
+      <section className="panel chat-column genie-chat">
+        <div className="panel-header genie-header">
+          <div className="genie-heading">
+            <div className="genie-avatar" aria-hidden="true">✦</div>
+            <div>
+              <h2>Genie</h2>
+              <span className="genie-status"><span /> Ready to help you order</span>
+            </div>
+          </div>
           <div className="header-controls">
             {ttsSupported && (
               <button
@@ -271,6 +352,7 @@ export default function ChatPanel({
                 setThreadId(null);
                 setMessages([]);
                 setToolStatuses([]);
+                setActivityText("");
                 setPendingApproval(null);
                 setUsedHindiSpeech(false);
                 setError("");
@@ -283,16 +365,6 @@ export default function ChatPanel({
           </div>
         </div>
 
-        <label className="address-box" style={{ marginBottom: "12px" }}>
-          MCP Bearer Token (generate one in Settings)
-          <input
-            type="password"
-            value={mcpToken}
-            onChange={(e) => setMcpToken(e.target.value)}
-            placeholder="twg_..."
-          />
-        </label>
-
         {/* Non-blocking warning if Hindi TTS voice pack is missing */}
         {ttsSupported && voiceLang === "hi-IN" && !hasHindiVoice && (
           <div className="voice-warning" role="note">
@@ -301,17 +373,44 @@ export default function ChatPanel({
           </div>
         )}
 
-        <div className="chat-log">
+        <div className="chat-log genie-thread" aria-live="polite">
           {messages.length === 0 ? (
-            <p className="muted small">
-              Try: &quot;Find South Indian restaurants&quot;, &quot;bhai 250 ke andar veg
-              dish batao&quot;, or &quot;मेरा कार्ट दिखाओ&quot;.
-            </p>
+            <div className="chat-empty-state">
+              <div className="genie-welcome-mark" aria-hidden="true">✦</div>
+              <span className="genie-eyebrow">YOUR FOOD, YOUR WAY</span>
+              <h1>What sounds<br />good today?</h1>
+              <p>Ask me to find a dish, explore a cuisine, or build your cart.</p>
+              <div className="genie-suggestions">
+                {[
+                  "Find South Indian restaurants",
+                  "Suggest a veg meal under ₹250",
+                  "Show my cart",
+                ].map((prompt) => (
+                  <button
+                    className="genie-suggestion"
+                    key={prompt}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => setInput(prompt)}
+                  >
+                    {prompt}<span aria-hidden="true">↗</span>
+                  </button>
+                ))}
+              </div>
+            </div>
           ) : (
             messages.map((m, idx) => (
               <div key={idx} className={`chat-bubble chat-${m.role}`}>
+                {m.role === "assistant" && (
+                  <span className="message-avatar" aria-hidden="true">✦</span>
+                )}
                 <div className="chat-bubble-text">
-                  {m.text || (loading && m.role === "assistant" ? "..." : "")}
+                  {m.text || (loading && m.role === "assistant" ? (
+                    <span className="genie-activity" role="status" aria-live="polite">
+                      <span className="genie-activity-spinner" aria-hidden="true" />
+                      {activityText || "Preparing your response..."}
+                    </span>
+                  ) : "")}
                 </div>
                 {m.role === "assistant" && m.text && ttsSupported && (
                   <button
@@ -329,6 +428,7 @@ export default function ChatPanel({
               </div>
             ))
           )}
+          <div ref={threadEndRef} />
         </div>
 
         {/* Inline tool-call status pills */}
@@ -424,23 +524,35 @@ export default function ChatPanel({
 
         {/* Error + Retry state */}
         {error && (
-          <div className="banner error" style={{ marginTop: "10px" }}>
-            <span>{error}</span>
-            {lastFailedPrompt && (
-              <button
-                className="btn-secondary btn-small"
-                style={{ marginLeft: "10px" }}
-                onClick={() => sendPrompt(lastFailedPrompt)}
-                disabled={loading}
-              >
-                Retry
-              </button>
-            )}
+          <div className="chat-error-card" role="alert">
+            <div className="chat-error-main">
+              <span className="chat-error-icon" aria-hidden="true">!</span>
+              <div className="chat-error-copy">
+                <strong>{errorDescription.title}</strong>
+                <span>{errorDescription.message}</span>
+                {errorDescription.action && (
+                  <span>{errorDescription.action}</span>
+                )}
+              </div>
+              {lastFailedPrompt && (
+                <button
+                  className="btn-secondary btn-small"
+                  onClick={() => sendPrompt(lastFailedPrompt)}
+                  disabled={loading}
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+            <details className="chat-error-details">
+              <summary>Technical details</summary>
+              <p>{errorDescription.technicalDetails}</p>
+            </details>
           </div>
         )}
 
         {/* Input row with EN/हिंदी toggle and Mic button */}
-        <form className="search-bar chat-input-row" onSubmit={handleSubmit}>
+        <form className="search-bar chat-input-row genie-composer" onSubmit={handleSubmit}>
           {sttSupported && (
             <div className="voice-controls">
               <div className="lang-toggle" role="group" aria-label="Voice language">
@@ -480,70 +592,87 @@ export default function ChatPanel({
             onChange={handleInputChange}
             disabled={loading || Boolean(pendingApproval)}
             placeholder={getInputPlaceholder()}
+            aria-label="Message Genie"
           />
           <button
             type="submit"
             className="btn-primary"
             disabled={loading || Boolean(pendingApproval)}
+            aria-label="Send message"
           >
-            {loading ? "..." : "Send"}
+            {loading ? "…" : "↑"}
           </button>
         </form>
+        <p className="genie-disclaimer">Genie can make mistakes. Review your cart before placing an order.</p>
       </section>
 
-      {/* Right column: Live Cart */}
-      <aside className="panel live-cart">
-        <div className="panel-header">
-          <h2>Live Cart ({cart.total_items})</h2>
-          <button className="btn-secondary btn-small" onClick={onRefreshCart}>
-            Refresh
+      <aside className="panel live-cart genie-cart">
+        <div className="genie-cart-header">
+          <div>
+            <span className="genie-eyebrow">YOUR ORDER</span>
+            <h2>Live cart <span className="genie-cart-count">{cart.total_items}</span></h2>
+          </div>
+          <button
+            className="btn-secondary btn-small"
+            onClick={onRefreshCart}
+            aria-label="Refresh cart"
+          >
+            ↻
           </button>
         </div>
 
         {cart.items.length === 0 ? (
-          <p className="muted small">
-            Your cart is empty. Ask Twiggy Genie to add dishes or browse Restaurants.
-          </p>
+          <div className="genie-cart-empty">
+            <span aria-hidden="true">🛍️</span>
+            <strong>Your cart is waiting</strong>
+            <p className="muted small">Ask Genie to find something delicious and add it here.</p>
+          </div>
         ) : (
           <>
-            <div className="cart-list">
+            <div className="cart-list genie-cart-list">
               {cart.items.map((item) => (
                 <div className="cart-item" key={item.dish_id}>
-                  <div>
-                    <strong>{item.dish_name}</strong>
-                    <div className="muted small">₹{item.unit_price.toFixed(2)} each</div>
+                  <div className="genie-cart-item-main">
+                    <div className="genie-cart-item-title">
+                      <strong>{item.dish_name}</strong>
+                      <span>₹{item.line_total.toFixed(2)}</span>
+                    </div>
+                    <div className="genie-cart-item-controls">
+                      <div className="qty-controls">
+                        <button
+                          className="btn-small"
+                          aria-label={`Decrease ${item.dish_name} quantity`}
+                          onClick={() =>
+                            item.quantity > 1
+                              ? onUpdateQty(item.dish_id, item.quantity - 1)
+                              : onRemove(item.dish_id)
+                          }
+                        >
+                          −
+                        </button>
+                        <span>{item.quantity}</span>
+                        <button
+                          className="btn-small"
+                          aria-label={`Increase ${item.dish_name} quantity`}
+                          onClick={() => onUpdateQty(item.dish_id, item.quantity + 1)}
+                        >
+                          +
+                        </button>
+                      </div>
+                      <span className="muted small">₹{item.unit_price.toFixed(2)} each</span>
+                      <button
+                        className="btn-text danger"
+                        onClick={() => onRemove(item.dish_id)}
+                      >
+                        Remove
+                      </button>
+                    </div>
                   </div>
-                  <div className="qty-controls">
-                    <button
-                      className="btn-small"
-                      onClick={() =>
-                        item.quantity > 1
-                          ? onUpdateQty(item.dish_id, item.quantity - 1)
-                          : onRemove(item.dish_id)
-                      }
-                    >
-                      −
-                    </button>
-                    <span>{item.quantity}</span>
-                    <button
-                      className="btn-small"
-                      onClick={() => onUpdateQty(item.dish_id, item.quantity + 1)}
-                    >
-                      +
-                    </button>
-                    <button
-                      className="btn-text danger"
-                      onClick={() => onRemove(item.dish_id)}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                  <div className="line-total">₹{item.line_total.toFixed(2)}</div>
                 </div>
               ))}
             </div>
 
-            <div className="cart-summary" style={{ marginTop: "12px" }}>
+            <div className="cart-summary genie-cart-summary">
               <div className="row">
                 <span>Subtotal</span>
                 <span>₹{cart.subtotal.toFixed(2)}</span>
@@ -559,8 +688,7 @@ export default function ChatPanel({
             </div>
 
             <button
-              className="btn-secondary"
-              style={{ marginTop: "10px", width: "100%" }}
+              className="btn-secondary genie-clear-cart"
               onClick={onClearCart}
             >
               Clear Cart

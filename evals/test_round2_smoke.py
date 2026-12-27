@@ -2,6 +2,7 @@
 
 import os
 import json
+import hashlib
 import math
 import unittest
 
@@ -44,7 +45,9 @@ class RoundTwoSmokeTests(unittest.TestCase):
             json={"name": "Test User", "email": "test@example.com", "password": "testpass123"},
         )
         self.assertEqual(response.status_code, 201)
-        self.access_token = response.json()["access_token"]
+        self.auth_data = response.json()
+        self.access_token = self.auth_data["access_token"]
+        self.mcp_token = self.auth_data["mcp_token"]
         self.auth_headers = {"Authorization": f"Bearer {self.access_token}"}
 
     def tearDown(self):
@@ -72,6 +75,10 @@ class RoundTwoSmokeTests(unittest.TestCase):
         with self.Session() as db:
             user = db.query(User).filter(User.email == "test@example.com").one()
             self.assertIsNone(user.default_address)
+            self.assertEqual(
+                user.mcp_token_hash,
+                hashlib.sha256(self.mcp_token.encode()).hexdigest(),
+            )
 
             oauth_user = User(
                 name="OAuth User",
@@ -86,6 +93,20 @@ class RoundTwoSmokeTests(unittest.TestCase):
             json={"email": "oauth@example.com", "password": "not-a-password"},
         )
         self.assertEqual(login.status_code, 401)
+
+        valid_login = self.client.post(
+            "/api/auth/login",
+            json={"email": "test@example.com", "password": "testpass123"},
+        )
+        self.assertEqual(valid_login.status_code, 200)
+        self.assertEqual(valid_login.json()["mcp_token"], self.mcp_token)
+
+        token_response = self.client.get(
+            "/api/auth/mcp-token",
+            headers=self.auth_headers,
+        )
+        self.assertEqual(token_response.status_code, 200)
+        self.assertEqual(token_response.json()["token"], self.mcp_token)
 
     def test_fresh_database_tables_include_current_model_columns(self):
         engine = create_engine("sqlite://")
@@ -116,6 +137,50 @@ class RoundTwoSmokeTests(unittest.TestCase):
             self.assertIn("address", user_columns)
         finally:
             engine.dispose()
+
+    def test_restaurant_catalog_is_validated_and_filtered_by_delivery_address(self):
+        response = self.client.get(
+            "/api/restaurants",
+            params={
+                **self._delivery_address("Bangalore", "560001"),
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        restaurants = response.json()
+        self.assertEqual(len(restaurants), 20)
+        self.assertTrue(all(restaurant["city"] == "Bengaluru" for restaurant in restaurants))
+
+        invalid_city = self.client.get(
+            "/api/restaurants",
+            params=self._delivery_address("Hosapete", "583201"),
+        )
+        self.assertEqual(invalid_city.status_code, 422)
+        self.assertEqual(invalid_city.json()["detail"]["code"], "UNSUPPORTED_CITY")
+        self.assertEqual(
+            invalid_city.json()["detail"]["serviceable_cities"],
+            ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"],
+        )
+
+        invalid_pin = self.client.get(
+            "/api/restaurants",
+            params=self._delivery_address("Bengaluru", "400001"),
+        )
+        self.assertEqual(invalid_pin.status_code, 422)
+        self.assertEqual(invalid_pin.json()["detail"]["code"], "PINCODE_CITY_MISMATCH")
+
+    def test_menu_omits_exact_duplicate_rows_but_keeps_distinct_variants(self):
+        response = self.client.get("/api/restaurants/R008/menu")
+        self.assertEqual(response.status_code, 200)
+        dishes = response.json()
+        dabeli = [dish for dish in dishes if dish["name"] == "Dabeli"]
+        self.assertEqual(len(dabeli), 1)
+        self.assertEqual(dabeli[0]["dish_id"], "D0179")
+        self.assertTrue(all("prep_minutes" in dish for dish in dishes))
+
+        rava_upma = self.client.get("/api/restaurants/R001/menu")
+        variants = [dish for dish in rava_upma.json() if dish["name"] == "Rava Upma"]
+        self.assertEqual(len(variants), 2)
+        self.assertEqual(len({dish["price"] for dish in variants}), 2)
 
     def test_cart_totals_order_and_cancel(self):
         cart = self._add_dish()
@@ -246,12 +311,13 @@ class RoundTwoSmokeTests(unittest.TestCase):
         self.assertEqual(closed.status_code, 409)
         self.assertEqual(closed.json()["detail"]["code"], "RESTAURANT_CLOSED")
 
-    def test_mcp_token_create_use_and_revoke(self):
-        created = self.client.post(
+    def test_mcp_token_is_automatic_persistent_use_and_revoke(self):
+        created = self.client.get(
             "/api/auth/mcp-token",
             headers=self.auth_headers,
         )
         self.assertEqual(created.status_code, 200)
+        self.assertEqual(created.json()["token"], self.mcp_token)
         mcp_headers = {"Authorization": f"Bearer {created.json()['token']}"}
 
         response = self.client.post(
@@ -336,6 +402,13 @@ class RoundTwoSmokeTests(unittest.TestCase):
             json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
         )
         self.assertEqual(denied.status_code, 401)
+
+        relogin = self.client.post(
+            "/api/auth/login",
+            json={"email": "test@example.com", "password": "testpass123"},
+        )
+        self.assertEqual(relogin.status_code, 200)
+        self.assertNotEqual(relogin.json()["mcp_token"], self.mcp_token)
 
     def test_csv_seed_is_idempotent_and_injection_descriptions_are_neutralized(self):
         with self.Session() as db:

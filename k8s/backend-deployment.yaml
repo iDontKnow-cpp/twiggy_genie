@@ -40,6 +40,11 @@ spec:
                 secretKeyRef:
                   name: twiggy-secrets
                   key: GOOGLE_API_KEY
+            - name: MCP_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: twiggy-secrets
+                  key: MCP_TOKEN_SECRET
             - name: MCP_SERVER_URL
               value: "http://twiggy-backend-svc:8000/mcp"
           readinessProbe:

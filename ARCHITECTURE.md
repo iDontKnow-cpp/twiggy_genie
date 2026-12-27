@@ -52,7 +52,7 @@ flowchart LR
 
 | Layer | File(s) | Responsibility |
 | --- | --- | --- |
-| **React UI** | `frontend/src/App.jsx`, `frontend/src/components/*` | Login/Register modal, Restaurant/Menu browser, Live Cart drawer & split view, Order History, Settings modal (MCP token), Genie Chat with tool pills & HITL Approval card |
+| **React UI** | `frontend/src/App.jsx`, `frontend/src/components/*` | Login/Register modal, Restaurant/Menu browser, Live Cart drawer & split view, Order History, account Settings, Genie Chat with tool pills & HITL Approval card |
 | **API / SSE Client** | `frontend/src/api.js` | Standard `fetch()` wrapper with `Authorization: Bearer` header plus `streamChatMessage()` using `response.body.getReader()` (since native `EventSource` cannot send custom Bearer headers) |
 | **Voice Hooks** | `frontend/src/hooks/useVoiceInput.js`, `useSpeechOutput.js` | Browser-only Web Speech API STT & TTS (`en-IN` and `hi-IN`) with speech-only text cleanup (~0 MB backend RAM overhead) |
 | **FastAPI App** | `backend/app/main.py` | CORS middleware, table creation from current models, idempotent CSV seeding, router mounting |
@@ -75,8 +75,9 @@ Twiggy Genie separates **two** bearer tokens, both stored exclusively as **SHA-2
    - Sent by React in `Authorization: Bearer <access_token>` for `/api/*` routes.
    - Revoked immediately on `POST /api/auth/logout`.
 2. **Per-User MCP Bearer Token (`users.mcp_token_hash`, prefixed `twg_`)**
-   - Generated via `POST /api/auth/mcp-token` and shown once in the Settings modal.
-   - Revoked via `DELETE /api/auth/mcp-token` (clears the hash so `/mcp` immediately returns `401`).
+   - Provisioned automatically during registration/login and reproducibly derived from the stable `MCP_TOKEN_SECRET`, user ID, and persisted issuance timestamp.
+   - Only its SHA-256 hash is stored in PostgreSQL. The frontend keeps the raw token in memory and passes it to chat; users never copy or manage it.
+   - Revoked via `DELETE /api/auth/mcp-token` (clears the hash so `/mcp` immediately returns `401`); a later login provisions a fresh token.
    - Passed per session to `MCPAdapter` inside `agent.py` so every MCP tool call resolves to `current_user` on the server — no `user_id` tool argument exists.
 
 **Thread ownership:** Every chat thread ID is scoped with the prefix `user-{current_user.id}-<hex>`. Both `POST /api/chat/stream` and `POST /api/chat/approve` verify that the requested `thread_id` starts with the authenticated user's prefix (`403 Forbidden` otherwise).
@@ -270,8 +271,8 @@ In addition to these SQLAlchemy tables, LangGraph's `AsyncPostgresSaver.setup()`
 
 ## 8. Implementation Notes & Constraints
 
-- **Import path when running FastAPI**: `backend/app/main.py` imports `app.*` / `routes.*` as well as `backend.mcp_server.server`, so run Uvicorn from the repo root with `PYTHONPATH=.:backend`.
+- **Import path when running FastAPI**: Run Uvicorn from the repo root with `--app-dir backend`; backend-local modules (`app`, `routes`, `mcp_server`, `seed`) then resolve consistently.
 - **Database setup and seeding**: `Base.metadata.create_all()` creates tables from `backend/app/models.py`; `backend/seed.py` idempotently upserts the 120 restaurant and 3,000 dish CSV rows. Restaurant city/coordinates come from `restaurants.csv`; prep time comes from `dishes.csv`. This setup expects a fresh database; `create_all()` does not upgrade existing tables.
-- **MCP token entry in UI**: Because only `users.mcp_token_hash` is persisted in PostgreSQL, the raw token cannot be retrieved later — users copy it once from **Settings** and paste it into the **Genie Chat** tab.
+- **MCP token lifecycle**: A stable `MCP_TOKEN_SECRET` is shared by every backend instance. The MCP credential is automatically restored from the authenticated account after login; only its hash is persisted in the database.
 - **Browser compatibility**: `SpeechRecognition` with `hi-IN` requires an online browser session (do not set `processLocally = true`). Hindi TTS audio depends on the user's browser/OS having a Hindi voice pack installed.
 - **Evals**: `evals/prompts.json` contains the deterministic 30-prompt suite; sample intents are also located in `backend/datasets/intents.json`.

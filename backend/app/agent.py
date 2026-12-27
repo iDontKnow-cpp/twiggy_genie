@@ -15,7 +15,8 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
-from psycopg.rows import dict_row
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 
 # Load values from the .env file (GOOGLE_API_KEY, DATABASE_URL, DIRECT_DATABASE_URL, MCP_SERVER_URL)
@@ -26,10 +27,10 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 # Direct Postgres URL for one-time checkpointer.setup() DDL; falls back to DATABASE_URL
 DIRECT_DATABASE_URL = os.getenv("DIRECT_DATABASE_URL") or DATABASE_URL
 MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://twiggy-backend-svc:8000/mcp")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium")
 
 # Shared runtime pool for LangGraph checkpoints (goes through PgBouncer)
-_checkpointer_pool: AsyncConnectionPool | None = None
+_checkpointer_pool: AsyncConnectionPool[AsyncConnection[DictRow]] | None = None
 
 # Tools that pause and wait for user Approve / Reject before writing to Postgres
 APPROVAL_REQUIRED_TOOLS = {"place_order", "cancel_order"}
@@ -96,7 +97,7 @@ def get_postgres_url(url: str | None = None) -> str:
 async def setup_checkpointer() -> None:
     """Run checkpointer.setup() once against DIRECT_DATABASE_URL (bypasses PgBouncer)."""
     direct_url = get_postgres_url(DIRECT_DATABASE_URL)
-    async with AsyncConnectionPool(
+    async with AsyncConnectionPool[AsyncConnection[DictRow]](
         conninfo=direct_url,
         min_size=1,
         max_size=1,
@@ -110,11 +111,11 @@ async def setup_checkpointer() -> None:
         await checkpointer.setup()
 
 
-async def get_checkpointer_pool() -> AsyncConnectionPool:
+async def get_checkpointer_pool() -> AsyncConnectionPool[AsyncConnection[DictRow]]:
     """Return the shared runtime checkpointer pool (PgBouncer-safe, max 3 conns/pod)."""
     global _checkpointer_pool
     if _checkpointer_pool is None:
-        _checkpointer_pool = AsyncConnectionPool(
+        _checkpointer_pool = AsyncConnectionPool[AsyncConnection[DictRow]](
             conninfo=get_postgres_url(DATABASE_URL),
             min_size=1,
             max_size=3,
@@ -471,14 +472,26 @@ async def stream_agent(
     reply_lang = resolve_reply_lang(user_message, preferred_lang)
 
     yield {"event": "meta", "data": {"thread_id": thread_id}}
+    yield {
+        "event": "activity",
+        "data": {"message": "Connecting to Genie services..."},
+    }
 
     full_reply_parts: list[str] = []
 
     pool = await get_checkpointer_pool()
     checkpointer = AsyncPostgresSaver(pool)
+    yield {
+        "event": "activity",
+        "data": {"message": "Loading restaurant and ordering tools..."},
+    }
     async with MCPAdapter(mcp_config) as adapter:
         tools = await adapter.list_tools()
         agent = build_agent_graph(tools, checkpointer=checkpointer)
+        yield {
+            "event": "activity",
+            "data": {"message": "Thinking about your request..."},
+        }
 
         async for event in agent.astream_events(
             {
@@ -489,6 +502,12 @@ async def stream_agent(
             version="v2",
         ):
             kind = event.get("event")
+
+            if kind == "on_chat_model_start":
+                yield {
+                    "event": "activity",
+                    "data": {"message": "Genie is thinking about your request..."},
+                }
 
             # Stream assistant text chunks as Gemini writes them
             if kind == "on_chat_model_stream":
@@ -511,6 +530,16 @@ async def stream_agent(
                 yield {
                     "event": "tool_end",
                     "data": {"tool": event.get("name", "tool"), "ok": not is_error},
+                }
+                yield {
+                    "event": "activity",
+                    "data": {
+                        "message": (
+                            "Preparing your answer..."
+                            if not is_error
+                            else "A step failed. Checking what I can still do..."
+                        )
+                    },
                 }
 
         # Check if the graph paused at a HITL interrupt()

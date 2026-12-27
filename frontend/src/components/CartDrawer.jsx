@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 
 export default function CartDrawer({
   cart,
+  deliveryAddress,
   onClose,
   onUpdateQty,
   onRemove,
@@ -9,9 +10,9 @@ export default function CartDrawer({
   onPreviewOrder,
   onPlaceOrder,
 }) {
-  const [addressLine, setAddressLine] = useState("");
-  const [city, setCity] = useState("");
-  const [pincode, setPincode] = useState("");
+  const [addressLine, setAddressLine] = useState(deliveryAddress.address_line);
+  const [city, setCity] = useState(deliveryAddress.city);
+  const [pincode, setPincode] = useState(deliveryAddress.pincode);
   const [preview, setPreview] = useState(null);
   const [previewing, setPreviewing] = useState(false);
   const [placing, setPlacing] = useState(false);
