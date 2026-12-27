@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: twiggy-backend
-  namespace: email-scheduler
+  namespace: twiggy-genie
   labels:
     app: twiggy-backend
     app.kubernetes.io/part-of: twiggy-genie
@@ -20,6 +20,7 @@ spec:
       containers:
         - name: backend
           image: twiggy-genie-backend:latest
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
           env:
@@ -47,18 +48,31 @@ spec:
                   key: MCP_TOKEN_SECRET
             - name: MCP_SERVER_URL
               value: "http://twiggy-backend-svc:8000/mcp"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
           readinessProbe:
             httpGet:
               path: /health
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 20
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: twiggy-backend-svc
-  namespace: email-scheduler
+  namespace: twiggy-genie
   labels:
     app: twiggy-backend
     app.kubernetes.io/part-of: twiggy-genie

@@ -42,3 +42,5 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+k8s/cloudflare-quicktest.yaml
