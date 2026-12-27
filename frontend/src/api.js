@@ -204,57 +204,119 @@ export async function streamChatMessage(
   mcpToken,
   threadId,
   onEvent,
-  preferredLang = "auto"
+  preferredLang = "auto",
+  deliveryAddress = null,
+  selectedRestaurantId = null
 ) {
   const token = getSavedToken();
   const headers = { "Content-Type": "application/json" };
+  const controller = new AbortController();
+  const TOTAL_TIMEOUT_MS = 180_000;
+  const IDLE_TIMEOUT_MS = 90_000;
+  let timeoutReason = "";
+  let idleTimeoutId;
+  const totalTimeoutId = window.setTimeout(() => {
+    timeoutReason = "total";
+    controller.abort();
+  }, TOTAL_TIMEOUT_MS);
+  const terminalEvents = new Set(["done", "approval_required", "error"]);
+  const resetIdleTimeout = () => {
+    window.clearTimeout(idleTimeoutId);
+    idleTimeoutId = window.setTimeout(() => {
+      timeoutReason = "idle";
+      controller.abort();
+    }, IDLE_TIMEOUT_MS);
+  };
+  resetIdleTimeout();
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch("/api/chat/stream", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      message,
-      mcp_token: mcpToken,
-      thread_id: threadId,
-      preferred_lang: preferredLang,
-    }),
-  });
+  try {
+    const response = await fetch("/api/chat/stream", {
+      method: "POST",
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        message,
+        mcp_token: mcpToken,
+        thread_id: threadId,
+        preferred_lang: preferredLang,
+        delivery_address: deliveryAddress,
+        selected_restaurant_id: selectedRestaurantId,
+      }),
+    });
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(errText || `Stream request failed (${response.status})`);
-  }
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(errText || `Stream request failed (${response.status})`);
+    }
+    if (!response.body) {
+      throw new Error("The chat response did not include a readable stream.");
+    }
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let receivedTerminalEvent = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() || "";
-
-    for (const block of blocks) {
+    function processBlock(block) {
       let eventName = "message";
-      let dataLine = "";
+      const dataLines = [];
 
       for (const line of block.split("\n")) {
         if (line.startsWith("event:")) {
           eventName = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
-          dataLine += line.slice(5).trim();
+          dataLines.push(line.slice(5).trimStart());
         }
       }
 
-      if (dataLine) {
-        onEvent(eventName, JSON.parse(dataLine));
+      if (dataLines.length > 0) {
+        onEvent(eventName, JSON.parse(dataLines.join("\n")));
+        if (terminalEvents.has(eventName)) receivedTerminalEvent = true;
       }
     }
+
+    while (true) {
+      let result;
+      try {
+        result = await reader.read();
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new Error(
+            timeoutReason === "idle"
+              ? "Genie’s response stream was inactive for 90 seconds. Please retry."
+              : "Genie took longer than 3 minutes to respond. Please try again."
+          );
+        }
+        throw error;
+      }
+      if (result.done) break;
+
+      resetIdleTimeout();
+      buffer += decoder.decode(result.value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+      for (const block of blocks) processBlock(block);
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) processBlock(buffer);
+    if (!receivedTerminalEvent) {
+      throw new Error("The chat stream ended before Genie finished responding. Please retry.");
+    }
+  } catch (error) {
+    if (controller.signal.aborted && error.name === "AbortError") {
+      throw new Error(
+        timeoutReason === "idle"
+          ? "Genie’s response stream was inactive for 90 seconds. Please retry."
+          : "Genie took longer than 3 minutes to respond. Please try again."
+      );
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(totalTimeoutId);
+    window.clearTimeout(idleTimeoutId);
   }
 }

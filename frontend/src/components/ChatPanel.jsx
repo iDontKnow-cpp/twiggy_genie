@@ -71,6 +71,9 @@ export default function ChatPanel({
   onClearCart,
   onRefreshCart,
   onOrderChanged,
+  deliveryAddress,
+  selectedRestaurantId,
+  onChangeAddress,
 }) {
   const [input, setInput] = useState("");
   const [threadId, setThreadId] = useState(null);
@@ -80,6 +83,7 @@ export default function ChatPanel({
   const [pendingApproval, setPendingApproval] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [errorDiagnostics, setErrorDiagnostics] = useState("");
   const [lastFailedPrompt, setLastFailedPrompt] = useState("");
   const threadEndRef = useRef(null);
 
@@ -138,6 +142,7 @@ export default function ChatPanel({
     setUsedHindiSpeech(false);
 
     setError("");
+    setErrorDiagnostics("");
     setLastFailedPrompt("");
     setToolStatuses([]);
     setActivityText("Getting Genie ready to help...");
@@ -211,21 +216,47 @@ export default function ChatPanel({
           } else if (event === "done") {
             setActivityText("");
             doneReply = data.reply || "";
-            setMessages((prev) => {
-              const copy = [...prev];
-              const last = copy[copy.length - 1];
-              if (last && last.role === "assistant" && !last.text && data.reply) {
-                copy[copy.length - 1] = { ...last, text: data.reply };
-              }
-              return copy;
-            });
+            if (!streamedText && !doneReply) {
+              hadError = true;
+              setError("Genie finished without returning a response. Please retry.");
+              setLastFailedPrompt(promptText);
+              setMessages((prev) => {
+                const last = prev[prev.length - 1];
+                return last?.role === "assistant" && !last.text
+                  ? prev.slice(0, -1)
+                  : prev;
+              });
+            } else {
+              setMessages((prev) => {
+                const copy = [...prev];
+                const last = copy[copy.length - 1];
+                if (last && last.role === "assistant" && !last.text && doneReply) {
+                  copy[copy.length - 1] = { ...last, text: doneReply };
+                }
+                return copy;
+              });
+            }
           } else if (event === "error") {
             hadError = true;
             setError(data.message || "Something went wrong while streaming.");
+            setErrorDiagnostics(
+              data.diagnostics
+                ? JSON.stringify(data.diagnostics, null, 2)
+                : data.message || "No diagnostic details were provided."
+            );
             setLastFailedPrompt(promptText);
+            setActivityText("");
+            setMessages((prev) => {
+              const last = prev[prev.length - 1];
+              return last?.role === "assistant" && !last.text
+                ? prev.slice(0, -1)
+                : prev;
+            });
           }
         },
-        preferredLang
+        preferredLang,
+        deliveryAddress,
+        selectedRestaurantId
       );
 
       // Speak ONLY after the SSE stream finishes with the complete reply text
@@ -239,7 +270,15 @@ export default function ChatPanel({
       }
     } catch (err) {
       setError(err.message);
+      setErrorDiagnostics(err.message);
       setLastFailedPrompt(promptText);
+      setActivityText("");
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        return last?.role === "assistant" && !last.text
+          ? prev.slice(0, -1)
+          : prev;
+      });
     } finally {
       setActivityText("");
       setLoading(false);
@@ -263,8 +302,9 @@ export default function ChatPanel({
   }
 
   async function handleDecision(approved) {
-    if (!threadId || !mcpToken) return;
+    if (!threadId || !mcpToken) return false;
     setError("");
+    setErrorDiagnostics("");
     setLoading(true);
 
     try {
@@ -290,10 +330,19 @@ export default function ChatPanel({
       if (approved && onOrderChanged) {
         onOrderChanged();
       }
+      return true;
     } catch (err) {
       setError(err.message);
+      setErrorDiagnostics(err.message);
+      return false;
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleChangeAddressFromApproval() {
+    if (await handleDecision(false)) {
+      onChangeAddress();
     }
   }
 
@@ -356,6 +405,7 @@ export default function ChatPanel({
                 setPendingApproval(null);
                 setUsedHindiSpeech(false);
                 setError("");
+                setErrorDiagnostics("");
                 setLastFailedPrompt("");
                 clearVoiceError();
               }}
@@ -363,6 +413,22 @@ export default function ChatPanel({
               New Chat
             </button>
           </div>
+        </div>
+
+        <div className="genie-delivery-address">
+          <span>
+            <strong>Delivering to:</strong>{" "}
+            {deliveryAddress.address_line}, {deliveryAddress.city} {deliveryAddress.pincode}
+          </span>
+          <button
+            type="button"
+            className="btn-text"
+            onClick={onChangeAddress}
+            disabled={Boolean(pendingApproval)}
+            title={pendingApproval ? "Reject the order confirmation to change address" : ""}
+          >
+            Change address
+          </button>
         </div>
 
         {/* Non-blocking warning if Hindi TTS voice pack is missing */}
@@ -405,7 +471,11 @@ export default function ChatPanel({
                   <span className="message-avatar" aria-hidden="true">✦</span>
                 )}
                 <div className="chat-bubble-text">
-                  {m.text || (loading && m.role === "assistant" ? (
+                  {m.role === "assistant" && m.text ? (
+                    <ReactMarkdown className="chat-markdown">
+                      {m.text}
+                    </ReactMarkdown>
+                  ) : m.text || (loading && m.role === "assistant" ? (
                     <span className="genie-activity" role="status" aria-live="polite">
                       <span className="genie-activity-spinner" aria-hidden="true" />
                       {activityText || "Preparing your response..."}
@@ -475,9 +545,21 @@ export default function ChatPanel({
                   {pendingApproval.estimated_delivery_time}
                 </div>
               )}
-              <div>
-                <strong>Note:</strong> {pendingApproval.delivery_note}
-              </div>
+              {pendingApproval.action === "cancel_order" ? (
+                <>
+                  <div>
+                    <strong>Current status:</strong>{" "}
+                    {pendingApproval.current_status}
+                  </div>
+                  <div>
+                    <strong>Action:</strong> {pendingApproval.delivery_note}
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <strong>Deliver to:</strong> {pendingApproval.delivery_note}
+                </div>
+              )}
             </div>
 
             <div className="drawer-actions">
@@ -496,6 +578,16 @@ export default function ChatPanel({
                 Approve
               </button>
             </div>
+            {pendingApproval.action === "place_order" && (
+              <button
+                type="button"
+                className="btn-text"
+                disabled={loading}
+                onClick={handleChangeAddressFromApproval}
+              >
+                Reject order and change address
+              </button>
+            )}
           </div>
         )}
 
@@ -546,7 +638,7 @@ export default function ChatPanel({
             </div>
             <details className="chat-error-details">
               <summary>Technical details</summary>
-              <p>{errorDescription.technicalDetails}</p>
+              <pre>{errorDiagnostics || errorDescription.technicalDetails}</pre>
             </details>
           </div>
         )}
@@ -699,3 +791,4 @@ export default function ChatPanel({
     </div>
   );
 }
+import ReactMarkdown from "react-markdown";

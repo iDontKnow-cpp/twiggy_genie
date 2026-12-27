@@ -1,10 +1,12 @@
 """Deterministic REST/MCP smoke checks; these use an isolated in-memory SQLite DB."""
 
+import asyncio
 import os
 import json
 import hashlib
 import math
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 os.environ.setdefault("GOOGLE_API_KEY", "test-key")
@@ -19,6 +21,7 @@ from app.database import Base, get_db
 from app.main import app
 from app.models import Dish, Restaurant, User
 from app.delivery import CITY_CENTERS, haversine_distance_km, normalize_city
+from app.agent import add_delivery_city_to_search, build_confirmation_payload
 from backend.seed import sanitize_restaurant_description, seed_database
 
 
@@ -107,6 +110,207 @@ class RoundTwoSmokeTests(unittest.TestCase):
         )
         self.assertEqual(token_response.status_code, 200)
         self.assertEqual(token_response.json()["token"], self.mcp_token)
+
+    def test_chat_stream_forwards_activity_tokens_and_completion(self):
+        async def fake_stream_agent(
+            user_message,
+            mcp_token,
+            thread_id,
+            preferred_lang,
+            delivery_address,
+            selected_restaurant,
+        ):
+            self.assertEqual(user_message, "Suggest a veg meal under 250")
+            self.assertEqual(mcp_token, self.mcp_token)
+            self.assertTrue(thread_id.startswith("user-"))
+            self.assertEqual(preferred_lang, "auto")
+            self.assertEqual(
+                delivery_address,
+                {
+                    "address_line": "12 MG Road",
+                    "city": "Bengaluru",
+                    "pincode": "560001",
+                    "country": "India",
+                },
+            )
+            self.assertEqual(
+                selected_restaurant,
+                {
+                    "restaurant_id": "R001",
+                    "city": "Bengaluru",
+                    "available_veg_types": ["nonveg", "veg"],
+                    "vegetarian_only": False,
+                },
+            )
+            yield {"event": "meta", "data": {"thread_id": thread_id}}
+            yield {"event": "activity", "data": {"message": "Thinking..."}}
+            yield {"event": "token", "data": {"text": "Try this meal."}}
+            yield {
+                "event": "done",
+                "data": {"thread_id": thread_id, "reply": "Try this meal."},
+            }
+
+        with patch("routes.chat.stream_agent", fake_stream_agent):
+            response = self.client.post(
+                "/api/chat/stream",
+                headers=self.auth_headers,
+                json={
+                    "message": "Suggest a veg meal under 250",
+                    "mcp_token": self.mcp_token,
+                    "delivery_address": self._delivery_address("Bangalore"),
+                    "selected_restaurant_id": "R001",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("text/event-stream", response.headers["content-type"])
+        self.assertIn("event: activity", response.text)
+        self.assertIn("event: token", response.text)
+        self.assertIn("Try this meal.", response.text)
+        self.assertIn("event: done", response.text)
+
+    def test_chat_stream_rejects_invalid_current_delivery_address(self):
+        response = self.client.post(
+            "/api/chat/stream",
+            headers=self.auth_headers,
+            json={
+                "message": "Place my order",
+                "mcp_token": self.mcp_token,
+                "delivery_address": {
+                    **self._delivery_address(),
+                    "pincode": "123",
+                },
+            },
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["detail"]["code"], "INVALID_PINCODE")
+
+    def test_genie_restaurant_search_is_bound_to_delivery_city(self):
+        search_args = add_delivery_city_to_search(
+            "search_restaurants",
+            {"city": "Pune"},
+            self._delivery_address("Bengaluru"),
+        )
+        self.assertEqual(search_args["city"], "Bengaluru")
+
+        response = self.client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {self.mcp_token}"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_restaurants",
+                    "arguments": search_args,
+                },
+            },
+        )
+        self.assertFalse(response.json()["result"]["isError"])
+        restaurants = json.loads(response.json()["result"]["content"][0]["text"])
+        self.assertTrue(restaurants)
+        self.assertTrue(all(item["city"] == "Bengaluru" for item in restaurants))
+
+    def test_cancel_confirmation_parses_mcp_tool_output(self):
+        order_data = {
+            "order_id": "ORD-6C905DC0",
+            "status": "Placed",
+            "total_amount": 383.0,
+            "items": [
+                {
+                    "dish_id": "D0001",
+                    "dish_name": "Paneer Tikka",
+                    "quantity": 1,
+                    "unit_price": 343.0,
+                    "line_total": 343.0,
+                }
+            ],
+        }
+
+        class StatusTool:
+            async def ainvoke(self, _args):
+                return ([{"type": "text", "text": json.dumps(order_data)}], None)
+
+        confirmation = asyncio.run(
+            build_confirmation_payload(
+                "cancel_order",
+                {"order_id": "ORD-6C905DC0"},
+                {"get_order_status": StatusTool()},
+            )
+        )
+
+        self.assertEqual(confirmation["current_status"], "Placed")
+        self.assertEqual(confirmation["total_amount"], 383.0)
+        self.assertEqual(confirmation["items"][0]["dish_name"], "Paneer Tikka")
+
+    def test_cancel_confirmation_fails_closed_if_order_lookup_is_empty(self):
+        class StatusTool:
+            async def ainvoke(self, _args):
+                return ([], None)
+
+        with self.assertRaisesRegex(RuntimeError, "cancellation was not offered"):
+            asyncio.run(
+                build_confirmation_payload(
+                    "cancel_order",
+                    {"order_id": "ORD-MISSING"},
+                    {"get_order_status": StatusTool()},
+                )
+            )
+
+    def test_chat_stream_shows_useful_redacted_provider_diagnostics(self):
+        async def failing_stream_agent(**_kwargs):
+            raise RuntimeError(
+                "Error calling model 'gemini-helium': 400 API_KEY_INVALID "
+                "API key not valid: test-key"
+            )
+            yield
+
+        with (
+            patch("routes.chat.stream_agent", failing_stream_agent),
+            patch("routes.chat.logger.exception"),
+        ):
+            response = self.client.post(
+                "/api/chat/stream",
+                headers=self.auth_headers,
+                json={
+                    "message": "Suggest a veg meal under 250",
+                    "mcp_token": self.mcp_token,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        error_block = next(
+            block for block in response.text.split("\n\n") if block.startswith("event: error")
+        )
+        payload = json.loads(error_block.split("data: ", 1)[1])
+        self.assertIn("API_KEY_INVALID", payload["message"])
+        self.assertEqual(payload["diagnostics"]["http_status"], 400)
+        self.assertEqual(payload["diagnostics"]["provider_code"], "API_KEY_INVALID")
+        self.assertEqual(payload["diagnostics"]["model"], "gemini-helium")
+        self.assertNotIn("test-key", json.dumps(payload))
+
+    def test_chat_stream_sends_heartbeat_while_agent_is_waiting(self):
+        async def slow_stream_agent(**_kwargs):
+            yield {"event": "activity", "data": {"message": "Thinking..."}}
+            await asyncio.sleep(0.02)
+            yield {"event": "done", "data": {"reply": "Ready."}}
+
+        with (
+            patch("routes.chat.stream_agent", slow_stream_agent),
+            patch("routes.chat.CHAT_STREAM_HEARTBEAT_SECONDS", 0.005),
+        ):
+            response = self.client.post(
+                "/api/chat/stream",
+                headers=self.auth_headers,
+                json={
+                    "message": "Suggest a veg meal under 250",
+                    "mcp_token": self.mcp_token,
+                },
+            )
+
+        self.assertIn(": keep-alive", response.text)
+        self.assertIn("event: done", response.text)
 
     def test_fresh_database_tables_include_current_model_columns(self):
         engine = create_engine("sqlite://")

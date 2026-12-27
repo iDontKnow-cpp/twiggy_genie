@@ -1060,6 +1060,21 @@ body.dark-mode .btn-replay:hover {
   font-size: 16px;
 }
 
+.genie-delivery-address {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid #e7e5e4;
+  color: #57534e;
+  font-size: 13px;
+}
+
+.genie-delivery-address .btn-text {
+  flex: 0 0 auto;
+}
+
 .chat-bubble {
   width: fit-content;
   max-width: min(84%, 720px);
@@ -1073,6 +1088,19 @@ body.dark-mode .btn-replay:hover {
 .chat-bubble-text {
   min-width: 0;
   white-space: pre-wrap;
+}
+
+.chat-markdown > :first-child {
+  margin-top: 0;
+}
+
+.chat-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.chat-markdown ul,
+.chat-markdown ol {
+  padding-left: 1.5em;
 }
 
 .message-avatar {
@@ -1415,6 +1443,7 @@ body.dark-mode .genie-cart-header h2 {
 }
 
 body.dark-mode .chat-empty-state > p,
+body.dark-mode .genie-delivery-address,
 body.dark-mode .genie-status,
 body.dark-mode .genie-activity {
   color: #9ca3af;

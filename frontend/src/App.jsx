@@ -499,6 +499,9 @@ export default function App() {
           <ChatPanel
             mcpToken={mcpToken}
             cart={cart}
+            deliveryAddress={deliveryAddress}
+            selectedRestaurantId={selectedRestaurant?.restaurant_id || null}
+            onChangeAddress={handleChangeAddress}
             onUpdateQty={handleUpdateQty}
             onRemove={handleRemoveFromCart}
             onClearCart={handleClearCart}

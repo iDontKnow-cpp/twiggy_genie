@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_mcp_user
 from app.database import get_db
+from app.delivery import normalize_city
 from app.models import Dish, Order, Restaurant, User
 from app.services import (
     add_dish_to_cart,
@@ -23,12 +24,13 @@ router = APIRouter(tags=["MCP"])
 TOOLS = [
     {
         "name": "search_restaurants",
-        "description": "Search restaurants by name, cuisine, or minimum rating.",
+        "description": "Search restaurants by delivery city, name, cuisine, or minimum rating.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Optional name or cuisine keyword"},
                 "cuisine": {"type": "string", "description": "Optional cuisine filter"},
+                "city": {"type": "string", "description": "Optional delivery city filter"},
                 "min_rating": {"type": "number", "description": "Optional minimum rating (0-5)"},
             },
         },
@@ -148,8 +150,11 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
         query = db.query(Restaurant)
         keyword = args.get("query")
         cuisine = args.get("cuisine")
+        city = args.get("city")
         min_rating = args.get("min_rating")
 
+        if city:
+            query = query.filter(Restaurant.city == normalize_city(str(city)))
         if keyword:
             pattern = f"%{str(keyword).strip()}%"
             query = query.filter(
@@ -165,6 +170,7 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
             {
                 "restaurant_id": r.restaurant_id,
                 "name": r.name,
+                "city": r.city,
                 "cuisine": r.cuisine,
                 "rating": r.rating,
                 "is_open": r.is_open,
