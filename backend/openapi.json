@@ -849,6 +849,54 @@
         }
       }
     },
+    "/api/orders/{order_id}/stream": {
+      "get": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Stream Order Status",
+        "description": "Push status changes for one of the logged-in user's orders over SSE.",
+        "operationId": "stream_order_status_api_orders__order_id__stream_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Order Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/orders/{order_id}/cancel": {
       "post": {
         "tags": [

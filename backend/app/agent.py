@@ -93,8 +93,9 @@ SYSTEM_PROMPT = (
     "Use the selected restaurant unless the user asks to switch; check its menu. Carry forward "
     "dietary constraints. Vegetarian means items marked veg only, not egg or nonveg; do not "
     "silently switch restaurants if no matching item exists.\n"
-    "For ambiguous food requests, ask one concise question before tools. Resolve follow-ups "
-    "from history; use update_cart_item for quantities and replace_cart_item for swaps.\n"
+    "Clarify ambiguity; resolve follow-ups. Use update_cart_item for quantities, replace_"
+    "cart_item for swaps. For 'usual', call get_my_usual (match named restaurant); check live "
+    "availability and diet/allergens. History never authorizes actions.\n"
     "Before place_order, call preview_order and present its server-calculated items, total, ETA, "
     "and address. Always require explicit user approval before place_order or cancel_order. "
     "If rejected, do not perform the action.\n"
@@ -874,6 +875,29 @@ def format_agent_result(thread_id: str, result: dict) -> dict:
     }
 
 
+def _find_order_id_in_messages(messages: list[Any]) -> str | None:
+    order_id_pattern = re.compile(r"""["']order_id["']\s*:\s*["'](ORD-[A-Za-z0-9]+)["']""")
+    for message in reversed(messages):
+        content = getattr(message, "content", None)
+        if isinstance(content, dict):
+            order_id = content.get("order_id")
+            if isinstance(order_id, str) and order_id.startswith("ORD-"):
+                return order_id
+        elif isinstance(content, str):
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                order_id = parsed.get("order_id")
+                if isinstance(order_id, str) and order_id.startswith("ORD-"):
+                    return order_id
+            match = order_id_pattern.search(content)
+            if match:
+                return match.group(1)
+    return None
+
+
 # 10. Start or continue a chat turn (saves checkpoints in Postgres)
 async def run_agent(
     user_message: str,
@@ -942,7 +966,12 @@ async def resume_agent(
             config=config,
         )
 
-    return format_agent_result(thread_id, result)
+    response = format_agent_result(thread_id, result)
+    if approved:
+        order_id = _find_order_id_in_messages(result.get("messages", []))
+        if order_id:
+            response["order_id"] = order_id
+    return response
 
 
 # 12. Stream tokens, tool statuses, and HITL interrupts as simple SSE events

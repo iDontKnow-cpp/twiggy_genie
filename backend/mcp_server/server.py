@@ -14,7 +14,7 @@ from app.delivery import (
     estimate_delivery_eta_minutes,
     normalize_city,
 )
-from app.models import CartItem, Dish, Order, Restaurant, User
+from app.models import CartItem, Dish, Order, OrderItem, Restaurant, User
 from app.services import (
     add_dish_to_cart,
     build_cart_out,
@@ -199,6 +199,23 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "get_my_usual",
+        "description": (
+            "Find the authenticated user's most frequently ordered dishes, optionally "
+            "at a named restaurant. Use for requests about their usual or past preferences; "
+            "this does not add anything to the cart."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "restaurant_name": {
+                    "type": "string",
+                    "description": "Optional restaurant name to match, e.g. Meghana's",
+                },
+            },
+        },
+    },
+    {
         "name": "get_order_status",
         "description": "Get the status and details of one order owned by the authenticated user.",
         "inputSchema": {
@@ -324,6 +341,32 @@ _ORDER_OUTPUT = {
         "customer_address", "created_at", "status", "items", "total_amount",
     ],
 }
+_USUAL_OUTPUT = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "dish_id": {"type": "string"},
+            "dish_name": {"type": "string"},
+            "restaurant_id": {"type": "string"},
+            "restaurant_name": {"type": "string"},
+            "city": {"type": "string"},
+            "quantity_ordered": {"type": "integer"},
+            "order_count": {"type": "integer"},
+            "last_ordered_at": {"type": "string", "format": "date-time"},
+        },
+        "required": [
+            "dish_id",
+            "dish_name",
+            "restaurant_id",
+            "restaurant_name",
+            "city",
+            "quantity_ordered",
+            "order_count",
+            "last_ordered_at",
+        ],
+    },
+}
 _CART_OUTPUT = {
     "type": "object",
     "properties": {
@@ -377,6 +420,7 @@ _OUTPUT_ITEMS = {
     "search_dishes": {"type": "array", "items": _DISH_SEARCH_OUTPUT},
     "get_menu": {"type": "array", "items": _DISH_OUTPUT},
     "list_my_orders": {"type": "array", "items": _ORDER_OUTPUT},
+    "get_my_usual": _USUAL_OUTPUT,
     "get_cart": _CART_OUTPUT,
     "add_to_cart": _CART_OUTPUT,
     "remove_from_cart": _CART_OUTPUT,
@@ -723,6 +767,79 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
             .all()
         )
         return [order_to_out(o).model_dump(mode="json") for o in orders]
+
+    if name == "get_my_usual":
+        query = (
+            db.query(
+                Dish.dish_id,
+                Dish.name.label("dish_name"),
+                Restaurant.restaurant_id,
+                Restaurant.name.label("restaurant_name"),
+                Restaurant.city,
+                Restaurant.is_open.label("restaurant_is_open"),
+                func.sum(OrderItem.quantity).label("quantity_ordered"),
+                func.count(func.distinct(Order.order_id)).label("order_count"),
+                func.max(Order.created_at).label("last_ordered_at"),
+            )
+            .join(Order, Order.order_id == OrderItem.order_id)
+            .join(Dish, Dish.dish_id == OrderItem.dish_id)
+            .join(Restaurant, Restaurant.restaurant_id == Order.restaurant_id)
+            .filter(Order.user_id == current_user.id)
+        )
+        restaurant_name = str(args.get("restaurant_name", "")).strip()
+        if restaurant_name:
+            query = query.filter(Restaurant.name.ilike(f"%{restaurant_name}%"))
+        rows = (
+            query.group_by(
+                Dish.dish_id,
+                Dish.name,
+                Restaurant.restaurant_id,
+                Restaurant.name,
+                Restaurant.city,
+                Restaurant.is_open,
+            )
+            .order_by(
+                func.count(func.distinct(Order.order_id)).desc(),
+                func.max(Order.created_at).desc(),
+                Dish.name.asc(),
+            )
+            .limit(50)
+            .all()
+        )
+        blocked_allergens = {
+            normalize_allergen(value) for value in (current_user.allergens or [])
+        }
+        preferences = []
+        for row in rows:
+            dish = db.get(Dish, row.dish_id)
+            if dish is None or not dish.is_available or not row.restaurant_is_open:
+                continue
+            if (
+                current_user.diet_preference in {"veg", "jain"}
+                and dish.veg_type.lower() != "veg"
+            ):
+                continue
+            if current_user.diet_preference == "jain" and not dish.jain_friendly:
+                continue
+            if blocked_allergens.intersection(
+                normalize_allergen(value) for value in (dish.allergens or [])
+            ):
+                continue
+            preferences.append(
+                {
+                    "dish_id": row.dish_id,
+                    "dish_name": row.dish_name,
+                    "restaurant_id": row.restaurant_id,
+                    "restaurant_name": row.restaurant_name,
+                    "city": row.city,
+                    "quantity_ordered": int(row.quantity_ordered),
+                    "order_count": int(row.order_count),
+                    "last_ordered_at": row.last_ordered_at.isoformat(),
+                }
+            )
+            if len(preferences) == 10:
+                break
+        return preferences
 
     if name == "get_order_status":
         order_id = str(args.get("order_id", "")).strip()

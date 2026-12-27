@@ -290,6 +290,7 @@ export async function streamChatMessage(
         }
       }
 
+
       if (dataLines.length > 0) {
         onEvent(eventName, JSON.parse(dataLines.join("\n")));
         if (terminalEvents.has(eventName)) receivedTerminalEvent = true;
@@ -336,5 +337,54 @@ export async function streamChatMessage(
   } finally {
     window.clearTimeout(totalTimeoutId);
     window.clearTimeout(idleTimeoutId);
+  }
+}
+
+export async function streamOrderStatus(orderId, onStatus, signal) {
+  const token = getSavedToken();
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const response = await fetch(
+    `/api/orders/${encodeURIComponent(orderId)}/stream`,
+    { headers, signal }
+  );
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(body || `Order tracking failed (${response.status})`);
+  }
+  if (!response.body) {
+    throw new Error("The order tracking response did not include a readable stream.");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const processBlock = (block) => {
+    let eventName = "";
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (eventName === "order_status" && dataLines.length) {
+      onStatus(JSON.parse(dataLines.join("\n")));
+    }
+  };
+
+  try {
+    while (!signal?.aborted) {
+      const result = await reader.read();
+      if (result.done) break;
+      buffer += decoder.decode(result.value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+      for (const block of blocks) processBlock(block);
+    }
+  } catch (error) {
+    if (!signal?.aborted) throw error;
+  } finally {
+    reader.releaseLock();
   }
 }

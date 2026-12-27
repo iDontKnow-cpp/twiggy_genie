@@ -16,7 +16,8 @@ It supports **English**, **Romanized Hinglish**, and **Devanagari Hindi** across
   - Add, update, remove, and clear cart items with **server-calculated totals** (delivery fee: ₹40 when non-empty; client prices are never accepted).
 - **Delivery & Checkout**: Preview checkout with validated India address fields, six-digit PIN/city checks, same-city coverage, server-calculated totals and distance-based ETA. The signed preview snapshot is revalidated at confirmation; orders above ₹2,000 trigger a second confirmation.
 - **Order Lifecycle Simulator**: Orders move automatically through `Placed → Accepted → Preparing → Out for Delivery → Delivered`; closed restaurants cannot accept orders.
-- **Authenticated MCP Server (`POST /mcp`)**: Streamable HTTP JSON-RPC 2.0 endpoint authenticated via each user's MCP bearer token. Exposes 14 typed tools, per-user scoped, with structured output schemas. `place_order` requires an unexpired confirmation returned by `preview_order`.
+- **Authenticated MCP Server (`POST /mcp`)**: Streamable HTTP JSON-RPC 2.0 endpoint authenticated via each user's MCP bearer token. Exposes 15 typed tools, per-user scoped, with structured output schemas. `place_order` requires an unexpired confirmation returned by `preview_order`.
+- **Preference Memory**: When asked for a usual, Genie retrieves the signed-in user's frequently ordered dishes (optionally filtered to a named restaurant), then checks live availability and dietary constraints. History never adds to the cart or authorizes an order by itself.
 - **LangGraph + Gemini + MCP Agent**: Connects per session via `MCPAdapter` (`langchain[mcp]`), passing the logged-in user's MCP bearer token, with structured JSON tool-error handling and exponential backoff retry for Gemini `429 RESOURCE_EXHAUSTED`.
 - **HITL Approval Gate (Postgres Checkpoints)**: Read tools run automatically; `place_order` and `cancel_order` pause with LangGraph `interrupt()` and save state in PostgreSQL (`AsyncPostgresSaver`) so the user can click **Approve** or **Reject** in React before any DB write happens.
 - **Guardrails**:
@@ -25,6 +26,7 @@ It supports **English**, **Romanized Hinglish**, and **Devanagari Hindi** across
   - Deterministic backend policy checks strip forbidden LLM args and enforce saved diet/allergen preferences on cart/order writes.
   - Output hygiene redacting secrets, `twg_...` tokens, `Bearer ...` headers, and system-prompt text.
 - **SSE Streaming (`POST /api/chat/stream`)**: Streams assistant tokens, inline tool-call status pills, and HITL approval requests over Server-Sent Events using `fetch()` streaming (so `Authorization: Bearer` headers work).
+- **Live Order Tracking**: After an order is approved in chat, status transitions are pushed into the conversation over authenticated SSE; ownership is checked before a stream is opened.
 - **Client-Side Voice I/O (Web Speech API)**: Zero backend RAM overhead. Supports `EN` / `हिंदी` mic input (populates the input box without auto-sending), live interim preview, automatic Hindi TTS replies for Hindi voice input, manual `TTS On`/`TTS Off`, `Stop Audio`, and per-message audio replay.
 
 ---
@@ -50,7 +52,7 @@ Twiggy_Genie/
 │   ├── datasets/             # Sample JSON/CSV data (120 restaurants, 3,000 dishes, 40 intents)
 │   ├── mcp_server/
 │   │   ├── requirements.txt
-│   │   └── server.py         # Streamable HTTP /mcp JSON-RPC 2.0 server (14 scoped tools)
+│   │   └── server.py         # Streamable HTTP /mcp JSON-RPC 2.0 server (15 scoped tools)
 │   ├── routes/
 │   │   ├── auth.py           # /api/auth/* (register, login, logout, me, mcp-token)
 │   │   ├── cart.py           # /api/cart/*
@@ -168,6 +170,7 @@ Register or log in; the backend provisions the account's MCP token automatically
 
 | Group | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- | --- |
+| Orders | `GET` | `/api/orders/{order_id}/stream` | Authenticated | Stream owned order status updates (SSE) |
 | Health | `GET` | `/health` | None | Health check |
 | Auth | `POST` | `/api/auth/register` | None | Create user & return bearer token |
 | Auth | `POST` | `/api/auth/login` | None | Login & return bearer token |
@@ -215,6 +218,7 @@ Authenticated via `Authorization: Bearer twg_...` (SHA-256 hash lookup):
 - **Catalog / Cart tools**: `search_restaurants`, `search_dishes`, `get_menu`, `get_cart`, `add_to_cart`, `remove_from_cart`, `update_cart_item`, `replace_cart_item`, `find_jain_dish_from_pure_veg_restaurant`
 - **Order tools**: `preview_order`, `place_order`, `list_my_orders`, `get_order_status`, `cancel_order`
 - **HITL Approval-Gated tools**: `place_order`, `cancel_order`
+- **Preference tool**: `get_my_usual` (past orders for the authenticated user, filtered against current availability and saved diet/allergens)
 
 ---
 

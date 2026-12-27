@@ -1,4 +1,8 @@
+import asyncio
+import json
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -13,6 +17,8 @@ from app.services import (
 )
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
+ORDER_STATUS_POLL_SECONDS = 3
+TERMINAL_ORDER_STATUSES = {"Delivered", "Cancelled"}
 
 
 @router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
@@ -88,6 +94,68 @@ def get_order(
             detail="Order not found",
         )
     return order_to_out(order)
+
+
+@router.get(
+    "/{order_id}/stream",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "content": {
+                "text/event-stream": {"schema": {"type": "string"}},
+            }
+        }
+    },
+)
+async def stream_order_status(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Push status changes for one of the logged-in user's orders over SSE."""
+    order = (
+        db.query(Order)
+        .filter(Order.order_id == order_id, Order.user_id == current_user.id)
+        .first()
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    async def event_generator():
+        previous_status = None
+        while True:
+            db.expire_all()
+            current_order = (
+                db.query(Order)
+                .filter(Order.order_id == order_id, Order.user_id == current_user.id)
+                .first()
+            )
+            if current_order is None:
+                return
+            if current_order.status != previous_status:
+                previous_status = current_order.status
+                update = {
+                    "order_id": current_order.order_id,
+                    "status": current_order.status,
+                    "status_updated_at": (
+                        current_order.status_updated_at.isoformat()
+                        if current_order.status_updated_at
+                        else None
+                    ),
+                }
+                yield f"event: order_status\ndata: {json.dumps(update)}\n\n"
+            if current_order.status in TERMINAL_ORDER_STATUSES:
+                return
+            await asyncio.sleep(ORDER_STATUS_POLL_SECONDS)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/{order_id}/cancel", response_model=OrderOut)

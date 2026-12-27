@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
-from langchain_core.messages import AIMessageChunk, HumanMessage
+from langchain_core.messages import AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.database import Base, get_db
@@ -41,6 +41,7 @@ from app.agent import (
     restaurant_city_followup,
     simple_restaurant_search_args,
     stream_agent,
+    _find_order_id_in_messages,
 )
 from mcp_server.server import _run_tool
 from backend.seed import sanitize_restaurant_description, seed_database
@@ -755,6 +756,145 @@ class RoundTwoSmokeTests(unittest.TestCase):
                 db.query(CartItem).filter(CartItem.user_id == user.id).count(),
                 1,
             )
+
+    def test_get_my_usual_uses_only_the_authenticated_users_order_history(self):
+        for quantity in (1, 2):
+            self._add_dish(quantity=quantity)
+            address = self._delivery_address()
+            preview = self.client.post(
+                "/api/orders/preview",
+                headers=self.auth_headers,
+                json=address,
+            ).json()
+            placed = self.client.post(
+                "/api/orders",
+                headers=self.auth_headers,
+                json={**address, "confirmation_id": preview["confirmation_id"]},
+            )
+            self.assertEqual(placed.status_code, 201)
+
+        with self.Session() as db:
+            user = db.query(User).filter(User.email == "test@example.com").one()
+            restaurant = db.get(Restaurant, "R001")
+            assert restaurant is not None
+            usual = _run_tool(
+                "get_my_usual",
+                {"restaurant_name": restaurant.name},
+                user,
+                db,
+            )
+            self.assertTrue(usual)
+            self.assertTrue(all(row["restaurant_id"] == "R001" for row in usual))
+            self.assertEqual(usual[0]["quantity_ordered"], 3)
+            self.assertEqual(usual[0]["order_count"], 2)
+
+            dish = db.get(Dish, usual[0]["dish_id"])
+            assert dish is not None
+            dish.allergens = ["peanut"]
+            user.allergens = ["groundnut"]
+            db.commit()
+            self.assertEqual(
+                _run_tool(
+                    "get_my_usual",
+                    {"restaurant_name": restaurant.name},
+                    user,
+                    db,
+                ),
+                [],
+            )
+
+            other_user = User(
+                name="Other User",
+                email="other@example.com",
+                password_hash="unused-test-hash",
+            )
+            db.add(other_user)
+            db.commit()
+            self.assertEqual(_run_tool("get_my_usual", {}, other_user, db), [])
+
+        mcp_call = self.client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {self.mcp_token}"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_my_usual",
+                    "arguments": {"restaurant_name": "R001"},
+                },
+            },
+        )
+        self.assertFalse(mcp_call.json()["result"]["isError"])
+        self.assertIn(
+            "get_my_usual",
+            {
+                tool["name"]
+                for tool in self.client.post(
+                    "/mcp",
+                    headers={"Authorization": f"Bearer {self.mcp_token}"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/list",
+                        "params": {},
+                    },
+                ).json()["result"]["tools"]
+            },
+        )
+
+    def test_order_status_sse_is_authenticated_and_reports_terminal_status(self):
+        self._add_dish()
+        address = self._delivery_address()
+        preview = self.client.post(
+            "/api/orders/preview",
+            headers=self.auth_headers,
+            json=address,
+        ).json()
+        placed = self.client.post(
+            "/api/orders",
+            headers=self.auth_headers,
+            json={**address, "confirmation_id": preview["confirmation_id"]},
+        ).json()
+        with self.Session() as db:
+            order = db.get(Order, placed["order_id"])
+            assert order is not None
+            order.status = "Delivered"
+            db.commit()
+
+        stream = self.client.get(
+            f"/api/orders/{placed['order_id']}/stream",
+            headers=self.auth_headers,
+        )
+        self.assertEqual(stream.status_code, 200)
+        self.assertIn("event: order_status", stream.text)
+        self.assertIn('"status": "Delivered"', stream.text)
+        self.assertEqual(
+            self.client.get(f"/api/orders/{placed['order_id']}/stream").status_code,
+            401,
+        )
+
+        second_auth = self.client.post(
+            "/api/auth/register",
+            json={
+                "name": "Second User",
+                "email": "second@example.com",
+                "password": "testpass123",
+            },
+        ).json()
+        unauthorized_owner = self.client.get(
+            f"/api/orders/{placed['order_id']}/stream",
+            headers={"Authorization": f"Bearer {second_auth['access_token']}"},
+        )
+        self.assertEqual(unauthorized_owner.status_code, 404)
+
+    def test_resume_result_extracts_order_id_for_chat_tracking(self):
+        self.assertEqual(
+            _find_order_id_in_messages(
+                [ToolMessage(content="{'order_id': 'ORD-ABC123'}", tool_call_id="call-1")]
+            ),
+            "ORD-ABC123",
+        )
 
     def test_restaurant_city_followup_uses_only_previous_verified_search_results(self):
         self.assertEqual(

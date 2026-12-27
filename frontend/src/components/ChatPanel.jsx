@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { sendChatApproval, streamChatMessage } from "../api.js";
+import {
+  sendChatApproval,
+  streamChatMessage,
+  streamOrderStatus,
+} from "../api.js";
 import { useSpeechOutput } from "../hooks/useSpeechOutput.js";
 import { useVoiceInput } from "../hooks/useVoiceInput.js";
 
@@ -81,6 +85,8 @@ export default function ChatPanel({
   const [toolStatuses, setToolStatuses] = useState([]);
   const [activityText, setActivityText] = useState("");
   const [pendingApproval, setPendingApproval] = useState(null);
+  const [trackingOrderId, setTrackingOrderId] = useState(null);
+  const latestOrderStatus = useRef(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [errorDiagnostics, setErrorDiagnostics] = useState("");
@@ -93,6 +99,32 @@ export default function ChatPanel({
       if (thread) thread.scrollTop = thread.scrollHeight;
     }
   }, [messages]);
+
+  useEffect(() => {
+    if (!trackingOrderId || !mcpToken) return undefined;
+    const controller = new AbortController();
+    latestOrderStatus.current = null;
+    streamOrderStatus(
+      trackingOrderId,
+      (update) => {
+        if (latestOrderStatus.current === update.status) return;
+        latestOrderStatus.current = update.status;
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "system",
+            text: `Live update for order ${update.order_id}: ${update.status}.`,
+          },
+        ]);
+      },
+      controller.signal
+    ).catch((err) => {
+      if (!controller.signal.aborted) {
+        setError(`Live order tracking stopped: ${err.message}`);
+      }
+    });
+    return () => controller.abort();
+  }, [trackingOrderId, mcpToken]);
 
   // Voice input / output state (English, Hinglish, and Hindi)
   const [voiceLang, setVoiceLang] = useState("en-IN");
@@ -330,6 +362,13 @@ export default function ChatPanel({
         highValueConfirmed
       );
       setPendingApproval(null);
+      if (
+        approved &&
+        pendingApproval?.action === "place_order" &&
+        typeof data.order_id === "string"
+      ) {
+        setTrackingOrderId(data.order_id);
+      }
       setMessages((prev) => [
         ...prev,
         {
