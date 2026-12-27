@@ -21,7 +21,8 @@ flowchart LR
         CHAT["Chat Router (/api/chat, /stream, /approve)"]
         GRD["Guardrails (guardrails.py)"]
         AGT["LangGraph Agent (agent.py)"]
-        SVC["Shared Services (services.py)"]
+        SVC["Shared cart/order logic (services.py)"]
+        DEL["Delivery validation & ETA (delivery.py)"]
         MCP["MCP Server (POST /mcp)"]
     end
 
@@ -39,10 +40,11 @@ flowchart LR
     AGT -->|"AsyncPostgresSaver"| PG
     API --> SVC
     MCP --> SVC
+    SVC --> DEL
     SVC --> PG
 ```
 
-**Design principle:** Keep business logic, authentication, ownership, and price calculation strictly on the backend (`services.py` + `auth.py` + `guardrails.py`), shared by both REST endpoints and MCP tools.
+**Design principle:** REST routes handle HTTP concerns; shared cart/order operations in `services.py` and delivery policy in `delivery.py` are used by both REST endpoints and MCP tools. This avoids duplicating checkout rules or making MCP call HTTP route handlers.
 
 ---
 
@@ -53,10 +55,11 @@ flowchart LR
 | **React UI** | `frontend/src/App.jsx`, `frontend/src/components/*` | Login/Register modal, Restaurant/Menu browser, Live Cart drawer & split view, Order History, Settings modal (MCP token), Genie Chat with tool pills & HITL Approval card |
 | **API / SSE Client** | `frontend/src/api.js` | Standard `fetch()` wrapper with `Authorization: Bearer` header plus `streamChatMessage()` using `response.body.getReader()` (since native `EventSource` cannot send custom Bearer headers) |
 | **Voice Hooks** | `frontend/src/hooks/useVoiceInput.js`, `useSpeechOutput.js` | Browser-only Web Speech API STT & TTS (`en-IN` and `hi-IN`) with speech-only text cleanup (~0 MB backend RAM overhead) |
-| **FastAPI App** | `backend/app/main.py` | CORS middleware, lifespan DB initialization (`Base.metadata.create_all`), router mounting |
+| **FastAPI App** | `backend/app/main.py` | CORS middleware, table creation from current models, idempotent CSV seeding, router mounting |
 | **Auth & Tokens** | `backend/app/auth.py`, `backend/routes/auth.py` | PBKDF2-SHA256 password hashing, SHA-256 hashed login tokens (`auth_tokens`), SHA-256 hashed per-user MCP tokens (`users.mcp_token_hash`) |
-| **Shared Services** | `backend/app/services.py` | Cart & order CRUD, single-restaurant cart rule, server-side price/subtotal/delivery-fee computation, ownership & status transition enforcement |
-| **MCP Server** | `backend/mcp_server/server.py` | Streamable HTTP JSON-RPC 2.0 endpoint (`POST /mcp`) exposing 9 tools scoped strictly to the user resolved from the MCP bearer token |
+| **Shared Cart/Order Logic** | `backend/app/services.py` | Cart/order CRUD, signed preview snapshots, server-side price computation, ownership & status enforcement |
+| **Delivery Logic** | `backend/app/delivery.py` | City/PIN validation, delivery coverage, ETA calculation, distance adapter |
+| **MCP Server** | `backend/mcp_server/server.py` | Streamable HTTP JSON-RPC 2.0 endpoint (`POST /mcp`) exposing 10 tools scoped strictly to the user resolved from the MCP bearer token |
 | **Guardrails** | `backend/app/guardrails.py` | Input injection/scope checks (EN/Hinglish/HI), deterministic tool-arg sanitization, output secret/prompt redaction |
 | **LangGraph Agent** | `backend/app/agent.py` | `StateGraph` (`assistant` ↔ `tools`), dynamic `reply_mode` system prompt, Gemini 429 exponential backoff, structured JSON tool-error handling, HITL `interrupt()` gate, `AsyncPostgresSaver` checkpointing, SSE event generator |
 | **Chat Routes** | `backend/routes/chat.py` | `POST /api/chat`, `POST /api/chat/stream` (SSE), `POST /api/chat/approve` with per-user `thread_id` prefix enforcement |
@@ -121,7 +124,7 @@ sequenceDiagram
 
 ### 4.2 Human-in-the-Loop (HITL) Approval Gate
 
-Read/cart tools execute automatically. Mutating financial actions (`place_order`, `cancel_order`) pause before writing to PostgreSQL:
+Read/cart tools execute automatically. Mutating financial actions (`place_order`, `cancel_order`) pause before writing to PostgreSQL. Orders are first previewed by the delivery service; the signed snapshot travels with the approval and is revalidated before the write:
 
 ```mermaid
 sequenceDiagram
@@ -132,14 +135,14 @@ sequenceDiagram
     participant PG as Postgres Checkpoints
     participant MCP as /mcp Server
 
-    Agent->>MCP: Read-only get_cart / get_order_status
-    MCP-->>Agent: Server-verified items & total
+    Agent->>MCP: preview_order (address, city, PIN)
+    MCP-->>Agent: Coverage, items, server total, ETA, signed snapshot
     Agent->>PG: interrupt(confirmation) saves checkpoint
     Chat-->>UI: SSE approval_required {thread_id, confirmation}
     Note over UI: Renders amber Approval Card (Approve / Reject)
     User->>UI: Clicks Approve or Reject
-    UI->>Chat: POST /api/chat/approve {thread_id, approved, mcp_token}
-    Chat->>Agent: resume_agent() -> Command(resume={approved})
+    UI->>Chat: POST /api/chat/approve {thread_id, approved, preview_token}
+    Chat->>Agent: resume_agent() -> Command(resume={approved, preview_token})
     Agent->>PG: Load saved checkpoint (survives server restarts)
     alt approved == true
         Agent->>MCP: Execute place_order / cancel_order
@@ -157,9 +160,10 @@ sequenceDiagram
 
 1. **Input Guardrail (`check_user_input`)**
    - Blocks English, Hinglish, and Hindi prompt-injection/override/discount phrases (exact substrings + flexible regexes) and obvious off-topic prompts before calling Gemini.
-2. **Deterministic Backend Policy (`sanitize_tool_args` + `services.py`)**
-   - Strips forbidden LLM-supplied fields: `price`, `unit_price`, `total`, `total_amount`, `subtotal`, `delivery_fee`, `discount`, `user_id`, `customer_id`, `owner_id`, `status`, `role`.
-   - `services.py` always reads prices from the `dishes` table, applies the server-side ₹40 delivery fee, enforces single-restaurant carts, and enforces `order.user_id == current_user.id`.
+2. **Deterministic Backend Policy (`sanitize_tool_args` + `services.py` / `delivery.py`)**
+   - Strips forbidden LLM-supplied fields, including prices, totals, ownership fields, and order preview tokens.
+   - Services always read prices/prep times from the `dishes` table, apply the server-side ₹40 delivery fee, enforce single-restaurant carts and city coverage, and revalidate signed order previews.
+   - Restaurant descriptions are untrusted catalog data, sanitized before API responses and never used as agent instructions.
 3. **HITL Gate (`APPROVAL_REQUIRED_TOOLS`)**
    - `place_order` and `cancel_order` always trigger `interrupt()` regardless of the user's language or phrasing.
 4. **Output Hygiene (`clean_output_text`)**
@@ -198,8 +202,8 @@ erDiagram
         int id PK
         string name
         string email UK
-        string password_hash
-        string address
+        string password_hash "nullable for OAuth-backed identities"
+        string address "nullable optional default address; checkout supplies delivery address"
         string mcp_token_hash UK "SHA-256 hex only, nullable"
         datetime mcp_token_created_at
         datetime created_at
@@ -214,9 +218,13 @@ erDiagram
         string restaurant_id PK "R001-R120"
         string name
         string cuisine
+        string city
+        string description "sanitized catalog text"
+        float lat
+        float lng
         float rating
-        int prep_minutes
-        float distance_km
+        string open_hours
+        int price_band
         bool is_open
     }
     DISHES {
@@ -224,6 +232,7 @@ erDiagram
         string restaurant_id FK
         string name
         numeric price
+        int prep_minutes
         string veg_type
         bool jain_friendly
         json allergens
@@ -262,7 +271,7 @@ In addition to these SQLAlchemy tables, LangGraph's `AsyncPostgresSaver.setup()`
 ## 8. Implementation Notes & Constraints
 
 - **Import path when running FastAPI**: `backend/app/main.py` imports `app.*` / `routes.*` as well as `backend.mcp_server.server`, so run Uvicorn from the repo root with `PYTHONPATH=.:backend`.
-- **Database seeding**: `backend/seed.py` provides `load_restaurants()` and `load_dishes()` for reading `backend/datasets/restaurants.json` (120 rows) and `dishes.json` (3,000 rows).
+- **Database setup and seeding**: `Base.metadata.create_all()` creates tables from `backend/app/models.py`; `backend/seed.py` idempotently upserts the 120 restaurant and 3,000 dish CSV rows. Restaurant city/coordinates come from `restaurants.csv`; prep time comes from `dishes.csv`. This setup expects a fresh database; `create_all()` does not upgrade existing tables.
 - **MCP token entry in UI**: Because only `users.mcp_token_hash` is persisted in PostgreSQL, the raw token cannot be retrieved later — users copy it once from **Settings** and paste it into the **Genie Chat** tab.
 - **Browser compatibility**: `SpeechRecognition` with `hi-IN` requires an online browser session (do not set `processLocally = true`). Hindi TTS audio depends on the user's browser/OS having a Hindi voice pack installed.
-- **Evals**: `evals/prompts.json` is not currently present in the repository; sample evaluation intents are located in `backend/datasets/intents.json`.
+- **Evals**: `evals/prompts.json` contains the deterministic 30-prompt suite; sample intents are also located in `backend/datasets/intents.json`.

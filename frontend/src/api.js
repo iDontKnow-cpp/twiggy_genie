@@ -38,7 +38,11 @@ async function request(path, options = {}) {
   }
 
   if (!response.ok) {
-    const message = data && data.detail ? data.detail : `Request failed (${response.status})`;
+    const detail = data && data.detail;
+    const message =
+      detail && typeof detail === "object"
+        ? detail.message || detail.code || `Request failed (${response.status})`
+        : detail || `Request failed (${response.status})`;
     throw new Error(message);
   }
 
@@ -120,13 +124,17 @@ export function clearCart() {
 
 // ---------- Orders ----------
 
-export function placeOrder(customerAddress = "") {
-  const body = customerAddress.trim()
-    ? { customer_address: customerAddress.trim() }
-    : {};
+export function previewOrder(deliveryAddress) {
+  return request("/api/orders/preview", {
+    method: "POST",
+    body: JSON.stringify(deliveryAddress),
+  });
+}
+
+export function placeOrder(deliveryAddress, previewToken) {
   return request("/api/orders", {
     method: "POST",
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...deliveryAddress, preview_token: previewToken }),
   });
 }
 
@@ -159,13 +167,14 @@ export function sendChatMessage(
   });
 }
 
-export function sendChatApproval(threadId, approved, mcpToken) {
+export function sendChatApproval(threadId, approved, mcpToken, previewToken) {
   return request("/api/chat/approve", {
     method: "POST",
     body: JSON.stringify({
       thread_id: threadId,
       approved,
       mcp_token: mcpToken,
+      preview_token: previewToken,
     }),
   });
 }

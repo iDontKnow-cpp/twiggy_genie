@@ -1,12 +1,19 @@
 from contextlib import asynccontextmanager
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
 
 from app import models
 from app.agent import close_checkpointer_pool, setup_checkpointer
-from app.database import Base, DATABASE_URL, engine, get_direct_engine, is_postgres_url
-from backend import mcp_server
+from app.database import (
+    Base,
+    DATABASE_URL,
+    engine,
+    get_direct_engine,
+    is_postgres_url,
+)
+from backend.mcp_server import server as mcp_server
+from backend.seed import seed_database
 from routes import auth, cart, chat, orders, restaurants
 
 
@@ -17,10 +24,12 @@ async def lifespan(app: FastAPI):
     direct_engine = get_direct_engine()
     try:
         Base.metadata.create_all(bind=direct_engine)
+        with Session(bind=direct_engine) as seed_session:
+            seed_database(seed_session)
     finally:
         direct_engine.dispose()
 
-    if is_postgres_url(DATABASE_URL):
+    if DATABASE_URL and is_postgres_url(DATABASE_URL):
         await setup_checkpointer()
 
     yield
@@ -50,7 +59,7 @@ app.include_router(restaurants.router)
 app.include_router(cart.router)
 app.include_router(orders.router)
 app.include_router(chat.router)
-app.include_router(mcp_server.server.router)
+app.include_router(mcp_server.router)
 
 
 @app.get("/health")

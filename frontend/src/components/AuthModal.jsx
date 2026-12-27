@@ -6,7 +6,6 @@ export default function AuthModal({ onSuccess, onClose }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [address, setAddress] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -17,7 +16,7 @@ export default function AuthModal({ onSuccess, onClose }) {
     try {
       let data;
       if (mode === "register") {
-        data = await registerUser({ name, email, password, address });
+        data = await registerUser({ name, email, password });
       } else {
         data = await loginUser({ email, password });
       }
@@ -97,18 +96,6 @@ export default function AuthModal({ onSuccess, onClose }) {
               placeholder="At least 6 characters"
             />
           </label>
-
-          {mode === "register" && (
-            <label>
-              Delivery Address
-              <input
-                type="text"
-                value={address}
-                onChange={(e) => setAddress(e.target.value)}
-                placeholder="12 MG Road, Bengaluru"
-              />
-            </label>
-          )}
 
           {error && <p className="error">{error}</p>}
 

@@ -49,7 +49,7 @@ def user_to_out(user: User) -> UserOut:
         id=user.id,
         name=user.name,
         email=user.email,
-        address=user.address,
+        address=user.default_address,
         has_mcp_token=user.mcp_token_hash is not None,
         mcp_token_created_at=user.mcp_token_created_at,
         created_at=user.created_at,

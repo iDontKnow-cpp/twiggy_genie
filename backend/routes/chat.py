@@ -28,6 +28,7 @@ class ApprovalRequest(BaseModel):
     thread_id: str = Field(..., min_length=1)
     approved: bool
     mcp_token: str = Field(..., min_length=1, description="User's MCP bearer token")
+    preview_token: str | None = Field(default=None, min_length=1)
 
 
 def format_sse(event_name: str, data: dict) -> str:
@@ -138,4 +139,5 @@ async def approve_action(
         thread_id=payload.thread_id,
         approved=payload.approved,
         mcp_token=payload.mcp_token,
+        preview_token=payload.preview_token,
     )

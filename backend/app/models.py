@@ -24,8 +24,10 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
-    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    address: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    default_address: Mapped[str | None] = mapped_column(
+        "address", String(500), default=None, nullable=True
+    )
 
     # We only store the SHA-256 hash of the MCP bearer token, never the raw token.
     mcp_token_hash: Mapped[str | None] = mapped_column(
@@ -42,6 +44,14 @@ class User(Base):
         back_populates="user", cascade="all, delete-orphan"
     )
     orders: Mapped[list["Order"]] = relationship(back_populates="user")
+
+    @property
+    def address(self) -> str | None:
+        return self.default_address
+
+    @address.setter
+    def address(self, value: str | None) -> None:
+        self.default_address = value
 
 
 class AuthToken(Base):
@@ -81,10 +91,14 @@ class Restaurant(Base):
 
     restaurant_id: Mapped[str] = mapped_column(String(20), primary_key=True)  # e.g. R001–R120
     name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    city: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     cuisine: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    description: Mapped[str] = mapped_column(String(1000), default="", nullable=False)
+    latitude: Mapped[float | None] = mapped_column("lat", Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column("lng", Float, nullable=True)
     rating: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
-    prep_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
+    open_hours: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    price_band: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_open: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     dishes: Mapped[list["Dish"]] = relationship(
@@ -104,6 +118,9 @@ class Dish(Base):
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, index=True)
+    prep_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    spice_level: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     veg_type: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
     jain_friendly: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, index=True

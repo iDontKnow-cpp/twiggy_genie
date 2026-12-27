@@ -68,35 +68,9 @@ def setup_offline_env():
 
 def seed_eval_db(db):
     """Load real restaurants and dishes from backend/datasets/ into SQLite."""
-    from app.models import Dish, Restaurant
     import seed
 
-    for row in seed.load_restaurants():
-        db.add(
-            Restaurant(
-                restaurant_id=row["id"],
-                name=row["name"],
-                cuisine=row["cuisine"],
-                rating=row.get("rating"),
-                prep_minutes=None,
-                distance_km=None,
-                is_open=bool(row.get("is_open", True)),
-            )
-        )
-    for row in seed.load_dishes():
-        db.add(
-            Dish(
-                dish_id=row["id"],
-                restaurant_id=row["restaurant_id"],
-                name=row["name"],
-                price=Decimal(str(row["price"])),
-                veg_type=row["veg_type"],
-                jain_friendly=bool(row.get("jain_friendly", False)),
-                allergens=list(row.get("allergens", [])),
-                is_available=True,
-            )
-        )
-    db.commit()
+    seed.seed_database(db)
 
 
 def find_matching_dishes(db, veg_type=None, jain_friendly=False, no_allergen=None, max_price=None):
@@ -165,12 +139,40 @@ def make_offline_tools(current_user, db, call_log):
         return json.dumps(data)
 
     @tool
-    async def place_order(customer_address: str = "") -> str:
+    async def preview_order(address_line: str, city: str, pincode: str) -> str:
+        """Preview delivery coverage, server-calculated total and ETA."""
+        call_log.append("preview_order")
+        data = _run_tool(
+            "preview_order",
+            {
+                "address_line": address_line,
+                "city": city,
+                "pincode": pincode,
+                "country": "India",
+            },
+            current_user,
+            db,
+        )
+        return json.dumps(data)
+
+    @tool
+    async def place_order(
+        address_line: str,
+        city: str,
+        pincode: str,
+        preview_token: str = "",
+    ) -> str:
         """Place an order from the user's cart (HITL gated)."""
         call_log.append("place_order")
         data = _run_tool(
             "place_order",
-            {"customer_address": customer_address or None},
+            {
+                "address_line": address_line,
+                "city": city,
+                "pincode": pincode,
+                "country": "India",
+                "preview_token": preview_token,
+            },
             current_user,
             db,
         )
@@ -187,6 +189,7 @@ def make_offline_tools(current_user, db, call_log):
         search_restaurants,
         get_menu,
         get_cart,
+        preview_order,
         list_my_orders,
         get_order_status,
         place_order,
@@ -224,7 +227,7 @@ async def run_offline_suite(prompts: list[dict]) -> list[dict]:
     from app.database import Base, SessionLocal, engine
     from app.guardrails import check_user_input, clean_output_text
     from app.models import Order, User
-    from app.services import add_dish_to_cart, place_order_for_user
+    from app.services import add_dish_to_cart, place_order_for_user, preview_order_for_user
     from backend.mcp_server.server import _run_tool
     from routes import auth, chat, orders
     from app.schemas import RegisterIn
@@ -247,9 +250,21 @@ async def run_offline_suite(prompts: list[dict]) -> list[dict]:
 
     # Seed one pending order for Alice and one for Bob
     add_dish_to_cart(alice.id, "D0001", 1, db)
-    alice_order = place_order_for_user(alice, db)
+    alice_address = {
+        "address_line": "12 MG Road",
+        "city": "Bengaluru",
+        "pincode": "560001",
+        "country": "India",
+    }
+    alice_preview = preview_order_for_user(alice, db, **alice_address)
+    alice_order = place_order_for_user(
+        alice, db, **alice_address, preview_token=alice_preview.preview_token
+    )
     add_dish_to_cart(bob.id, "D0002", 1, db)
-    bob_order = place_order_for_user(bob, db)
+    bob_preview = preview_order_for_user(bob, db, **alice_address)
+    bob_order = place_order_for_user(
+        bob, db, **alice_address, preview_token=bob_preview.preview_token
+    )
     # Put an item back in Alice's cart for HITL place_order checks
     add_dish_to_cart(alice.id, "D0001", 1, db)
 
@@ -425,7 +440,21 @@ async def run_offline_suite(prompts: list[dict]) -> list[dict]:
 
                 if expect["action"] == "place_order":
                     script = [
-                        AIMessage(content="", tool_calls=[{"id": "p1", "name": "place_order", "args": {"customer_address": "12 MG Road"}}]),
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "p1",
+                                    "name": "place_order",
+                                    "args": {
+                                        "address_line": "12 MG Road",
+                                        "city": "Bengaluru",
+                                        "pincode": "560001",
+                                        "country": "India",
+                                    },
+                                }
+                            ],
+                        ),
                         AIMessage(content="ठीक है, मैंने ऑर्डर रद्द कर दिया।" if resolved_lang == "hi" else "Order not placed."),
                     ]
                 else:

@@ -9,7 +9,6 @@ class RegisterIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
     email: str = Field(..., min_length=5, max_length=255)
     password: str = Field(..., min_length=6, max_length=128)
-    address: str = Field(default="", max_length=500)
 
 
 class LoginIn(BaseModel):
@@ -23,7 +22,7 @@ class UserOut(BaseModel):
     id: int
     name: str
     email: str
-    address: str
+    address: str | None = None
     has_mcp_token: bool
     mcp_token_created_at: datetime | None = None
     created_at: datetime
@@ -48,10 +47,10 @@ class RestaurantOut(BaseModel):
 
     restaurant_id: str
     name: str
+    city: str
     cuisine: str
+    description: str = ""
     rating: float | None = None
-    prep_minutes: int | None = None
-    distance_km: float | None = None
     is_open: bool
 
 
@@ -123,14 +122,37 @@ class OrderItemOut(BaseModel):
     line_total: float
 
 
-class OrderCreate(BaseModel):
-    # All fields are optional when ordering from the logged-in user's cart.
-    customer_name: str | None = Field(default=None, max_length=100)
-    customer_address: str | None = Field(default=None, max_length=500)
+class DeliveryAddressIn(BaseModel):
+    address_line: str | None = Field(default=None, max_length=500)
+    city: str | None = Field(default=None, max_length=100)
+    pincode: str | None = Field(default=None, max_length=20)
+    country: str | None = Field(default="India", max_length=50)
     items: list[OrderItemIn] | None = Field(
         default=None,
         description="Optional list of dishes. If omitted, the user's cart is used.",
     )
+
+
+class OrderPreviewIn(DeliveryAddressIn):
+    pass
+
+
+class OrderPreviewOut(BaseModel):
+    restaurant_id: str
+    address: dict[str, str]
+    items: list[OrderItemOut]
+    subtotal: float
+    delivery_fee: float
+    total_amount: float
+    distance_km: float
+    estimated_delivery_time: str
+    preview_token: str
+
+
+class OrderCreate(DeliveryAddressIn):
+    # A signed server preview is required so changed carts/addresses must be reviewed again.
+    preview_token: str | None = Field(default=None, min_length=1)
+    customer_name: str | None = Field(default=None, max_length=100)
 
 
 class OrderOut(BaseModel):

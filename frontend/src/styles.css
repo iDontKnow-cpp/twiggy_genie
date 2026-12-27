@@ -226,6 +226,27 @@ button:disabled {
   font-size: 14px;
 }
 
+.checkout-address-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.checkout-address-grid .address-box:last-child {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 520px) {
+  .checkout-address-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .checkout-address-grid .address-box:last-child {
+    grid-column: auto;
+  }
+}
+
 .cart-list {
   display: flex;
   flex-direction: column;

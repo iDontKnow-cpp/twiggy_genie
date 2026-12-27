@@ -29,7 +29,7 @@ spec:
                 secretKeyRef:
                   name: twiggy-secrets
                   key: DATABASE_URL
-            # Startup DDL (create_all), seed.py, migrations, checkpointer.setup() -> direct Postgres
+            # Startup DDL (create_all), seeding, checkpointer.setup() -> direct Postgres
             - name: DIRECT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -41,7 +41,7 @@ spec:
                   name: twiggy-secrets
                   key: GOOGLE_API_KEY
             - name: MCP_SERVER_URL
-              value: "http://127.0.0.1:8000/mcp"
+              value: "http://twiggy-backend-svc:8000/mcp"
           readinessProbe:
             httpGet:
               path: /health

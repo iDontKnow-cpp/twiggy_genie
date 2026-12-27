@@ -10,7 +10,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is not set in .env")
 
-# Direct Postgres URL for DDL (create_all), seed.py, migrations, and checkpointer.setup().
+# Direct Postgres URL for create_all, seed.py, and checkpointer.setup().
 # Falls back to DATABASE_URL so local dev without PgBouncer keeps working.
 DIRECT_DATABASE_URL = os.getenv("DIRECT_DATABASE_URL") or DATABASE_URL
 

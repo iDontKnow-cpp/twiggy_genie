@@ -194,7 +194,12 @@ export default function ChatPanel({
     setLoading(true);
 
     try {
-      const data = await sendChatApproval(threadId, approved, mcpToken.trim());
+      const data = await sendChatApproval(
+        threadId,
+        approved,
+        mcpToken.trim(),
+        pendingApproval?.preview_token
+      );
       setPendingApproval(null);
       setMessages((prev) => [
         ...prev,
@@ -364,6 +369,12 @@ export default function ChatPanel({
                 <strong>Server-verified total:</strong> ₹
                 {Number(pendingApproval.total_amount || 0).toFixed(2)}
               </div>
+              {pendingApproval.estimated_delivery_time && (
+                <div>
+                  <strong>Estimated delivery:</strong>{" "}
+                  {pendingApproval.estimated_delivery_time}
+                </div>
+              )}
               <div>
                 <strong>Note:</strong> {pendingApproval.delivery_note}
               </div>

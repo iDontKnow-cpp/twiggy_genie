@@ -1,11 +1,26 @@
 from decimal import Decimal
+from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.models import CartItem, Dish, Order, OrderItem, Restaurant, User
-from app.schemas import CartItemOut, CartOut, OrderItemIn, OrderItemOut, OrderOut, OrderStatus
+from app.delivery import (
+    build_delivery_quote,
+    normalize_delivery_address,
+    signed_snapshot,
+    verify_snapshot,
+)
+from app.schemas import (
+    CartItemOut,
+    CartOut,
+    OrderItemIn,
+    OrderItemOut,
+    OrderOut,
+    OrderPreviewOut,
+    OrderStatus,
+)
 
 DELIVERY_FEE = Decimal("40.00")
 
@@ -179,17 +194,11 @@ def order_to_out(order: Order) -> OrderOut:
     )
 
 
-def place_order_for_user(
+def _get_order_pairs(
     user: User,
     db: Session,
-    customer_name: str | None = None,
-    customer_address: str | None = None,
-    items: list[OrderItemIn] | None = None,
-) -> OrderOut:
-    """
-    Create an order for the logged-in user.
-    All dish prices and totals are calculated on the server from the Dish table.
-    """
+    items: list[OrderItemIn] | None,
+) -> tuple[list[tuple[Dish, int]], bool]:
     using_cart = not items
     pairs: list[tuple[Dish, int]] = []
 
@@ -208,7 +217,7 @@ def place_order_for_user(
                 )
             pairs.append((row.dish, row.quantity))
     else:
-        for req_item in items:
+        for req_item in items or []:
             dish = db.query(Dish).filter(Dish.dish_id == req_item.dish_id).first()
             if not dish:
                 raise HTTPException(
@@ -222,46 +231,181 @@ def place_order_for_user(
                 )
             pairs.append((dish, req_item.quantity))
 
-    # Ensure every dish belongs to the same restaurant.
-    restaurant_id = pairs[0][0].restaurant_id
-    for dish, _ in pairs:
-        if dish.restaurant_id != restaurant_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="All dishes in an order must be from the same restaurant",
-            )
+    restaurant_ids = {dish.restaurant_id for dish, _ in pairs}
+    if len(restaurant_ids) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="All dishes in an order must be from the same restaurant",
+        )
+    return pairs, using_cart
 
+
+def _build_order_snapshot(
+    user: User,
+    db: Session,
+    address_line: str | None,
+    city: str | None,
+    pincode: str | None,
+    country: str | None,
+    items: list[OrderItemIn] | None = None,
+) -> tuple[dict[str, Any], list[tuple[Dish, int]], bool, Restaurant, dict[str, Any]]:
+    pairs, using_cart = _get_order_pairs(user, db, items)
+    restaurant_id = pairs[0][0].restaurant_id
     restaurant = (
         db.query(Restaurant)
         .filter(Restaurant.restaurant_id == restaurant_id)
         .first()
     )
-    est_time = "30-40 mins"
-    if restaurant and restaurant.prep_minutes:
-        est_time = f"{restaurant.prep_minutes + 15}-{restaurant.prep_minutes + 25} mins"
+    if not restaurant:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+
+    serviceable_cities = tuple(
+        row[0]
+        for row in db.query(Restaurant.city).distinct().order_by(Restaurant.city).all()
+        if row[0]
+    )
+    address = normalize_delivery_address(
+        address_line,
+        city,
+        pincode,
+        country,
+        serviceable_cities=serviceable_cities
+        or ("Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"),
+    )
+    quote = build_delivery_quote(restaurant, pairs, address)
 
     subtotal = Decimal("0.00")
-    order_items: list[OrderItem] = []
-    for dish, qty in pairs:
+    preview_items: list[OrderItemOut] = []
+    item_snapshot = []
+    for dish, quantity in pairs:
         price = Decimal(str(dish.price))
-        subtotal += price * qty
-        order_items.append(
-            OrderItem(dish_id=dish.dish_id, quantity=qty, unit_price=price)
+        subtotal += price * quantity
+        preview_items.append(
+            OrderItemOut(
+                dish_id=dish.dish_id,
+                dish_name=dish.name,
+                quantity=quantity,
+                unit_price=float(price),
+                line_total=float(price * quantity),
+            )
+        )
+        item_snapshot.append(
+            {
+                "dish_id": dish.dish_id,
+                "quantity": quantity,
+                "unit_price": str(price),
+                "prep_minutes": dish.prep_minutes,
+                "available": dish.is_available,
+            }
         )
 
     total_amount = subtotal + DELIVERY_FEE
-    final_name = (customer_name or user.name).strip()
-    final_address = (customer_address or user.address or "Default Address").strip()
+    snapshot = {
+        "user_id": user.id,
+        "restaurant": {
+            "restaurant_id": restaurant.restaurant_id,
+            "city": restaurant.city,
+            "is_open": restaurant.is_open,
+            "latitude": restaurant.latitude,
+            "longitude": restaurant.longitude,
+        },
+        "address": address,
+        "items": item_snapshot,
+        "subtotal": str(subtotal),
+        "delivery_fee": str(DELIVERY_FEE),
+        "total_amount": str(total_amount),
+        "distance_km": quote["distance_km"],
+        "estimated_delivery_time": quote["estimated_delivery_time"],
+    }
+    quote.update(
+        {
+            "restaurant_id": restaurant_id,
+            "address": address,
+            "items": preview_items,
+            "subtotal": float(subtotal),
+            "delivery_fee": float(DELIVERY_FEE),
+            "total_amount": float(total_amount),
+            "preview_token": signed_snapshot(snapshot),
+        }
+    )
+    return snapshot, pairs, using_cart, restaurant, quote
 
+
+def preview_order_for_user(
+    user: User,
+    db: Session,
+    address_line: str | None,
+    city: str | None,
+    pincode: str | None,
+    country: str | None = "India",
+    items: list[OrderItemIn] | None = None,
+) -> OrderPreviewOut:
+    _, _, _, _, preview = _build_order_snapshot(
+        user, db, address_line, city, pincode, country, items
+    )
+    return OrderPreviewOut(**preview)
+
+
+def place_order_for_user(
+    user: User,
+    db: Session,
+    address_line: str | None,
+    city: str | None,
+    pincode: str | None,
+    preview_token: str | None,
+    country: str | None = "India",
+    customer_name: str | None = None,
+    items: list[OrderItemIn] | None = None,
+) -> OrderOut:
+    """Revalidate a signed order preview and persist server-priced cart items."""
+    try:
+        snapshot, pairs, using_cart, restaurant, preview = _build_order_snapshot(
+            user, db, address_line, city, pincode, country, items
+        )
+    except HTTPException as exc:
+        if preview_token:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "CONFIRMATION_STALE",
+                    "message": "Your delivery details or restaurant availability changed. Review the updated order before confirming.",
+                },
+            ) from exc
+        raise
+    if not verify_snapshot(snapshot, preview_token):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "CONFIRMATION_STALE",
+                "message": "Your cart, address, restaurant status, or price changed. Review the updated order before confirming.",
+            },
+        )
+
+    final_address = ", ".join(
+        (
+            preview["address"]["address_line"],
+            preview["address"]["city"],
+            preview["address"]["pincode"],
+            preview["address"]["country"],
+        )
+    )
+    order_items = [
+        OrderItem(
+            dish_id=dish.dish_id,
+            quantity=quantity,
+            unit_price=Decimal(str(dish.price)),
+        )
+        for dish, quantity in pairs
+    ]
     order = Order(
         order_id=f"ORD-{uuid4().hex[:8].upper()}",
         user_id=user.id,
-        restaurant_id=restaurant_id,
-        customer_name=final_name,
+        restaurant_id=restaurant.restaurant_id,
+        customer_name=(customer_name or user.name).strip(),
         customer_address=final_address,
         status=OrderStatus.place.value,
-        total_amount=total_amount,
-        estimated_delivery_time=est_time,
+        total_amount=Decimal(str(preview["total_amount"])),
+        estimated_delivery_time=preview["estimated_delivery_time"],
         items=order_items,
     )
     db.add(order)

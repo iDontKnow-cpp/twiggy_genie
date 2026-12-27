@@ -4,8 +4,13 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user
 from app.database import get_db
 from app.models import Order, User
-from app.schemas import OrderCreate, OrderOut
-from app.services import cancel_order_for_user, order_to_out, place_order_for_user
+from app.schemas import OrderCreate, OrderOut, OrderPreviewIn, OrderPreviewOut
+from app.services import (
+    cancel_order_for_user,
+    order_to_out,
+    place_order_for_user,
+    preview_order_for_user,
+)
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
@@ -20,8 +25,30 @@ def create_order(
     return place_order_for_user(
         user=current_user,
         db=db,
+        address_line=payload.address_line,
+        city=payload.city,
+        pincode=payload.pincode,
+        country=payload.country,
+        preview_token=payload.preview_token,
         customer_name=payload.customer_name,
-        customer_address=payload.customer_address,
+        items=payload.items,
+    )
+
+
+@router.post("/preview", response_model=OrderPreviewOut)
+def preview_order(
+    payload: OrderPreviewIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Validate delivery availability and calculate the checkout snapshot."""
+    return preview_order_for_user(
+        user=current_user,
+        db=db,
+        address_line=payload.address_line,
+        city=payload.city,
+        pincode=payload.pincode,
+        country=payload.country,
         items=payload.items,
     )
 

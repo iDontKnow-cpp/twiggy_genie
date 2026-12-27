@@ -14,6 +14,7 @@ from app.services import (
     cancel_order_for_user,
     order_to_out,
     place_order_for_user,
+    preview_order_for_user,
     remove_dish_from_cart,
 )
 
@@ -72,16 +73,35 @@ TOOLS = [
         },
     },
     {
-        "name": "place_order",
-        "description": "Place an order from the authenticated user's cart with server-calculated totals.",
+        "name": "preview_order",
+        "description": "Validate delivery coverage and preview server-calculated totals and ETA before confirmation.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "customer_address": {
-                    "type": "string",
-                    "description": "Optional delivery address. Defaults to the user's saved address.",
-                },
+                "address_line": {"type": "string", "description": "Street address or building"},
+                "city": {"type": "string", "description": "Serviceable delivery city"},
+                "pincode": {"type": "string", "description": "6-digit Indian PIN code"},
+                "country": {"type": "string", "default": "India"},
             },
+            "required": ["address_line", "city", "pincode"],
+        },
+    },
+    {
+        "name": "place_order",
+        "description": "Place the authenticated user's cart only with a valid server preview token and after user approval.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "address_line": {
+                    "type": "string",
+                    "description": "Street address or building",
+                },
+                "city": {"type": "string", "description": "Serviceable delivery city"},
+                "pincode": {"type": "string", "description": "6-digit Indian PIN code"},
+                "country": {"type": "string", "default": "India"},
+                "preview_token": {"type": "string", "description": "Token returned by preview_order"},
+            },
+            "required": ["address_line", "city", "pincode", "preview_token"],
         },
     },
     {
@@ -188,12 +208,26 @@ def _run_tool(name: str, args: dict, current_user: User, db: Session):
         dish_id = str(args.get("dish_id", "")).strip()
         return remove_dish_from_cart(current_user.id, dish_id, db).model_dump(mode="json")
 
+    if name == "preview_order":
+        preview = preview_order_for_user(
+            user=current_user,
+            db=db,
+            address_line=args.get("address_line"),
+            city=args.get("city"),
+            pincode=args.get("pincode"),
+            country=args.get("country", "India"),
+        )
+        return preview.model_dump(mode="json")
+
     if name == "place_order":
-        address = args.get("customer_address")
         return place_order_for_user(
             user=current_user,
             db=db,
-            customer_address=str(address) if address else None,
+            address_line=args.get("address_line"),
+            city=args.get("city"),
+            pincode=args.get("pincode"),
+            country=args.get("country", "India"),
+            preview_token=args.get("preview_token"),
         ).model_dump(mode="json")
 
     if name == "list_my_orders":
@@ -292,7 +326,16 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "content": [{"type": "text", "text": str(exc.detail)}],
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                json.dumps(exc.detail)
+                                if isinstance(exc.detail, dict)
+                                else str(exc.detail)
+                            ),
+                        }
+                    ],
                     "isError": True,
                 },
             }

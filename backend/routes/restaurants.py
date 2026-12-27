@@ -19,7 +19,11 @@ def get_restaurants(
     if q:
         pattern = f"%{q.strip()}%"
         query = query.filter(
-            or_(Restaurant.name.ilike(pattern), Restaurant.cuisine.ilike(pattern))
+            or_(
+                Restaurant.name.ilike(pattern),
+                Restaurant.cuisine.ilike(pattern),
+                Restaurant.city.ilike(pattern),
+            )
         )
     if cuisine:
         query = query.filter(Restaurant.cuisine.ilike(f"%{cuisine.strip()}%"))

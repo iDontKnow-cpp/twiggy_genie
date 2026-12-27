@@ -580,6 +580,53 @@
         ]
       }
     },
+    "/api/orders/preview": {
+      "post": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Preview Order",
+        "description": "Validate delivery availability and calculate the checkout snapshot.",
+        "operationId": "preview_order_api_orders_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderPreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderPreviewOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/orders/{order_id}": {
       "get": {
         "tags": [
@@ -676,6 +723,141 @@
         }
       }
     },
+    "/api/chat": {
+      "post": {
+        "tags": [
+          "Chat"
+        ],
+        "summary": "Chat",
+        "description": "Send a message to the Twiggy Genie agent (non-streaming).",
+        "operationId": "chat_api_chat_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/chat/stream": {
+      "post": {
+        "tags": [
+          "Chat"
+        ],
+        "summary": "Chat Stream",
+        "description": "Stream the agent's reply, tool-call statuses, and HITL approval requests\nover Server-Sent Events (SSE).\n\nFrontend note: use fetch() streaming instead of EventSource so you can send\nthe Authorization: Bearer <token> header.",
+        "operationId": "chat_stream_api_chat_stream_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/chat/approve": {
+      "post": {
+        "tags": [
+          "Chat"
+        ],
+        "summary": "Approve Action",
+        "description": "Approve or reject a paused place_order or cancel_order action.",
+        "operationId": "approve_action_api_chat_approve_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/mcp": {
       "post": {
         "tags": [
@@ -715,6 +897,44 @@
   },
   "components": {
     "schemas": {
+      "ApprovalRequest": {
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Thread Id"
+          },
+          "approved": {
+            "type": "boolean",
+            "title": "Approved"
+          },
+          "mcp_token": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Mcp Token",
+            "description": "User's MCP bearer token"
+          },
+          "preview_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Token"
+          }
+        },
+        "type": "object",
+        "required": [
+          "thread_id",
+          "approved",
+          "mcp_token"
+        ],
+        "title": "ApprovalRequest"
+      },
       "AuthOut": {
         "properties": {
           "access_token": {
@@ -864,6 +1084,52 @@
         ],
         "title": "CartOut"
       },
+      "ChatRequest": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Message"
+          },
+          "mcp_token": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Mcp Token",
+            "description": "User's MCP bearer token"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id",
+            "description": "Optional existing thread ID"
+          },
+          "preferred_lang": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "en",
+              "hi",
+              "hinglish"
+            ],
+            "title": "Preferred Lang",
+            "description": "Preferred reply language mode (auto, en, hi, or hinglish)",
+            "default": "auto"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "mcp_token"
+        ],
+        "title": "ChatRequest"
+      },
       "DishOut": {
         "properties": {
           "dish_id": {
@@ -976,19 +1242,7 @@
       },
       "OrderCreate": {
         "properties": {
-          "customer_name": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 100
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Customer Name"
-          },
-          "customer_address": {
+          "address_line": {
             "anyOf": [
               {
                 "type": "string",
@@ -998,7 +1252,44 @@
                 "type": "null"
               }
             ],
-            "title": "Customer Address"
+            "title": "Address Line"
+          },
+          "city": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "City"
+          },
+          "pincode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pincode"
+          },
+          "country": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 50
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Country",
+            "default": "India"
           },
           "items": {
             "anyOf": [
@@ -1014,6 +1305,30 @@
             ],
             "title": "Items",
             "description": "Optional list of dishes. If omitted, the user's cart is used."
+          },
+          "preview_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Token"
+          },
+          "customer_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customer Name"
           }
         },
         "type": "object",
@@ -1142,6 +1457,135 @@
         ],
         "title": "OrderOut"
       },
+      "OrderPreviewIn": {
+        "properties": {
+          "address_line": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address Line"
+          },
+          "city": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "City"
+          },
+          "pincode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pincode"
+          },
+          "country": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 50
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Country",
+            "default": "India"
+          },
+          "items": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/OrderItemIn"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Items",
+            "description": "Optional list of dishes. If omitted, the user's cart is used."
+          }
+        },
+        "type": "object",
+        "title": "OrderPreviewIn"
+      },
+      "OrderPreviewOut": {
+        "properties": {
+          "restaurant_id": {
+            "type": "string",
+            "title": "Restaurant Id"
+          },
+          "address": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Address"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OrderItemOut"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "subtotal": {
+            "type": "number",
+            "title": "Subtotal"
+          },
+          "delivery_fee": {
+            "type": "number",
+            "title": "Delivery Fee"
+          },
+          "total_amount": {
+            "type": "number",
+            "title": "Total Amount"
+          },
+          "distance_km": {
+            "type": "number",
+            "title": "Distance Km"
+          },
+          "estimated_delivery_time": {
+            "type": "string",
+            "title": "Estimated Delivery Time"
+          },
+          "preview_token": {
+            "type": "string",
+            "title": "Preview Token"
+          }
+        },
+        "type": "object",
+        "required": [
+          "restaurant_id",
+          "address",
+          "items",
+          "subtotal",
+          "delivery_fee",
+          "total_amount",
+          "distance_km",
+          "estimated_delivery_time",
+          "preview_token"
+        ],
+        "title": "OrderPreviewOut"
+      },
       "OrderStatus": {
         "type": "string",
         "enum": [
@@ -1173,12 +1617,6 @@
             "maxLength": 128,
             "minLength": 6,
             "title": "Password"
-          },
-          "address": {
-            "type": "string",
-            "maxLength": 500,
-            "title": "Address",
-            "default": ""
           }
         },
         "type": "object",
@@ -1199,9 +1637,18 @@
             "type": "string",
             "title": "Name"
           },
+          "city": {
+            "type": "string",
+            "title": "City"
+          },
           "cuisine": {
             "type": "string",
             "title": "Cuisine"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description",
+            "default": ""
           },
           "rating": {
             "anyOf": [
@@ -1214,28 +1661,6 @@
             ],
             "title": "Rating"
           },
-          "prep_minutes": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Prep Minutes"
-          },
-          "distance_km": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Distance Km"
-          },
           "is_open": {
             "type": "boolean",
             "title": "Is Open"
@@ -1245,6 +1670,7 @@
         "required": [
           "restaurant_id",
           "name",
+          "city",
           "cuisine",
           "is_open"
         ],
@@ -1265,7 +1691,14 @@
             "title": "Email"
           },
           "address": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Address"
           },
           "has_mcp_token": {
@@ -1295,7 +1728,6 @@
           "id",
           "name",
           "email",
-          "address",
           "has_mcp_token",
           "created_at"
         ],

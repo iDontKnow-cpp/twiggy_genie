@@ -126,6 +126,7 @@ FORBIDDEN_TOOL_ARGS = {
     "owner_id",
     "status",
     "role",
+    "preview_token",
 }
 
 

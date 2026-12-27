@@ -69,7 +69,7 @@ export default function SettingsModal({ user, onUserUpdated, onClose }) {
 
         <p className="muted small">
           Use this bearer token to connect an MCP client to{" "}
-          <code>http://127.0.0.1:8000/mcp</code> using{" "}
+          <code>/mcp</code> on the deployed app origin using{" "}
           <code>Authorization: Bearer &lt;token&gt;</code>. Only the SHA-256 hash is
           stored in PostgreSQL, so the raw token is shown only once.
         </p>

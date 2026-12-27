@@ -1,24 +1,78 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 export default function CartDrawer({
   cart,
-  defaultAddress,
   onClose,
   onUpdateQty,
   onRemove,
   onClear,
+  onPreviewOrder,
   onPlaceOrder,
 }) {
-  const [address, setAddress] = useState(defaultAddress || "");
+  const [addressLine, setAddressLine] = useState("");
+  const [city, setCity] = useState("");
+  const [pincode, setPincode] = useState("");
+  const [preview, setPreview] = useState(null);
+  const [previewing, setPreviewing] = useState(false);
   const [placing, setPlacing] = useState(false);
+  const [checkoutError, setCheckoutError] = useState("");
+  const busy = useRef(false);
+  const cartSignature = cart.items
+    .map((item) => `${item.dish_id}:${item.quantity}`)
+    .join("|");
+
+  useEffect(() => {
+    setPreview(null);
+  }, [cartSignature]);
+
+  function deliveryAddress() {
+    return {
+      address_line: addressLine.trim(),
+      city: city.trim(),
+      pincode: pincode.trim(),
+      country: "India",
+    };
+  }
+
+  async function handleReview() {
+    if (busy.current || cart.items.length === 0) return;
+    busy.current = true;
+    setPreviewing(true);
+    setCheckoutError("");
+    try {
+      const result = await onPreviewOrder(deliveryAddress());
+      setPreview(result);
+    } catch (err) {
+      setPreview(null);
+      setCheckoutError(err.message);
+    } finally {
+      busy.current = false;
+      setPreviewing(false);
+    }
+  }
 
   async function handleCheckout() {
+    if (busy.current || !preview || cart.items.length === 0) return;
+    busy.current = true;
     setPlacing(true);
+    setCheckoutError("");
     try {
-      await onPlaceOrder(address);
+      await onPlaceOrder(deliveryAddress(), preview.preview_token);
+    } catch (err) {
+      setCheckoutError(err.message);
+      setPreview(null);
     } finally {
+      busy.current = false;
       setPlacing(false);
     }
+  }
+
+  function updateAddress(setter) {
+    return (event) => {
+      setter(event.target.value);
+      setPreview(null);
+      setCheckoutError("");
+    };
   }
 
   return (
@@ -50,6 +104,7 @@ export default function CartDrawer({
                           ? onUpdateQty(item.dish_id, item.quantity - 1)
                           : onRemove(item.dish_id)
                       }
+                      disabled={previewing || placing}
                     >
                       −
                     </button>
@@ -57,12 +112,14 @@ export default function CartDrawer({
                     <button
                       className="btn-small"
                       onClick={() => onUpdateQty(item.dish_id, item.quantity + 1)}
+                      disabled={previewing || placing}
                     >
                       +
                     </button>
                     <button
                       className="btn-text danger"
                       onClick={() => onRemove(item.dish_id)}
+                      disabled={previewing || placing}
                     >
                       Remove
                     </button>
@@ -88,26 +145,113 @@ export default function CartDrawer({
             </div>
 
             <label className="address-box">
-              Delivery Address
+              Address line
               <input
                 type="text"
-                value={address}
-                onChange={(e) => setAddress(e.target.value)}
-                placeholder="Enter delivery address"
+                value={addressLine}
+                onChange={updateAddress(setAddressLine)}
+                placeholder="Flat / building, street"
+                maxLength={500}
+                required
+                disabled={previewing || placing}
               />
             </label>
 
+            <div className="checkout-address-grid">
+              <label className="address-box">
+                City
+                <input
+                  type="text"
+                  value={city}
+                  onChange={updateAddress(setCity)}
+                  placeholder="Choose a serviceable city"
+                  list="serviceable-cities"
+                  required
+                  disabled={previewing || placing}
+                />
+                <datalist id="serviceable-cities">
+                  <option value="Bengaluru" />
+                  <option value="Mumbai" />
+                  <option value="Delhi" />
+                  <option value="Hyderabad" />
+                  <option value="Chennai" />
+                  <option value="Pune" />
+                </datalist>
+              </label>
+              <label className="address-box">
+                PIN code
+                <input
+                  type="text"
+                  value={pincode}
+                  onChange={(event) => {
+                    setPincode(event.target.value.replace(/\D/g, "").slice(0, 6));
+                    setPreview(null);
+                    setCheckoutError("");
+                  }}
+                  placeholder="6 digits"
+                  inputMode="numeric"
+                  pattern="[1-9][0-9]{5}"
+                  maxLength={6}
+                  required
+                  disabled={previewing || placing}
+                />
+              </label>
+              <label className="address-box">
+                Country
+                <input type="text" value="India" readOnly />
+              </label>
+            </div>
+
+            {preview && (
+              <div className="info-box" aria-live="polite">
+                <div>
+                  <strong>Delivery ETA:</strong> {preview.estimated_delivery_time}
+                  {" · "}
+                  {preview.distance_km} km estimated route distance
+                </div>
+                <div>
+                  <strong>Reviewed total:</strong> ₹{preview.total_amount.toFixed(2)}
+                  {" (including ₹"}
+                  {preview.delivery_fee.toFixed(2)} delivery)
+                </div>
+              </div>
+            )}
+            {checkoutError && <p className="error" role="alert">{checkoutError}</p>}
+
             <div className="drawer-actions">
-              <button className="btn-secondary" onClick={onClear}>
+              <button
+                className="btn-secondary"
+                onClick={onClear}
+                disabled={previewing || placing}
+              >
                 Clear Cart
               </button>
-              <button
-                className="btn-primary"
-                onClick={handleCheckout}
-                disabled={placing}
-              >
-                {placing ? "Placing..." : "Place Order"}
-              </button>
+              {!preview ? (
+                <button
+                  className="btn-primary"
+                  onClick={handleReview}
+                  disabled={previewing || placing}
+                >
+                  {previewing ? "Checking delivery..." : "Review Order"}
+                </button>
+              ) : (
+                <>
+                  <button
+                    className="btn-secondary"
+                    onClick={() => setPreview(null)}
+                    disabled={placing}
+                  >
+                    Edit details
+                  </button>
+                  <button
+                    className="btn-primary"
+                    onClick={handleCheckout}
+                    disabled={placing || previewing}
+                  >
+                    {placing ? "Placing..." : "Confirm & Place Order"}
+                  </button>
+                </>
+              )}
             </div>
           </>
         )}

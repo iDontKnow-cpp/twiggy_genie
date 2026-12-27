@@ -11,6 +11,7 @@ import {
   getSavedToken,
   logoutUser,
   placeOrder,
+  previewOrder,
   removeFromCart,
   saveToken,
   updateCartItem,
@@ -156,17 +157,18 @@ export default function App() {
     }
   }
 
-  async function handlePlaceOrder(address) {
-    try {
-      const newOrder = await placeOrder(address);
-      setCart(EMPTY_CART);
-      setShowCart(false);
-      setOrders((prev) => [newOrder, ...prev]);
-      setActiveTab("orders");
-      flash(`Order ${newOrder.order_id} placed!`);
-    } catch (err) {
-      setError(err.message);
-    }
+  async function handlePreviewOrder(address) {
+    return previewOrder(address);
+  }
+
+  async function handlePlaceOrder(address, previewToken) {
+    const newOrder = await placeOrder(address, previewToken);
+    setCart(EMPTY_CART);
+    setShowCart(false);
+    setOrders((prev) => [newOrder, ...prev]);
+    setActiveTab("orders");
+    flash(`Order ${newOrder.order_id} placed!`);
+    return newOrder;
   }
 
   async function handleCancelOrder(orderId) {
@@ -339,11 +341,11 @@ export default function App() {
       {showCart && user && (
         <CartDrawer
           cart={cart}
-          defaultAddress={user.address}
           onClose={() => setShowCart(false)}
           onUpdateQty={handleUpdateQty}
           onRemove={handleRemoveFromCart}
           onClear={handleClearCart}
+          onPreviewOrder={handlePreviewOrder}
           onPlaceOrder={handlePlaceOrder}
         />
       )}

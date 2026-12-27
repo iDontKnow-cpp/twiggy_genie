@@ -34,7 +34,7 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
         name=payload.name.strip(),
         email=email,
         password_hash=hash_password(payload.password),
-        address=payload.address.strip(),
+        default_address=None,
     )
     db.add(user)
     db.commit()
@@ -51,7 +51,11 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
 def login(payload: LoginIn, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
-    if not user or not verify_password(payload.password, user.password_hash):
+    if (
+        not user
+        or user.password_hash is None
+        or not verify_password(payload.password, user.password_hash)
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",

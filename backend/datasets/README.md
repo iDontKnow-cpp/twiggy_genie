@@ -13,7 +13,7 @@ India AI Open, Round 2, AI Engineer (Build). Seed your Twiggy Commerce API from 
 ## Notes
 
 - Keep the ids as they are: our automated tests use them (for example `get_menu` on R001 and `add_to_cart` with D0001).
-- Delivery ETA = `prep_minutes` + travel time from the restaurant's `lat`/`lng` to the user's address.
+- Restaurants provide `city`, `lat`, and `lng`; dish rows provide `prep_minutes`. The simulation estimates delivery to the serviceable city's center using Haversine distance × 1.3, 18 km/h travel speed, maximum dish prep time, and a 4-minute buffer. Checkout requires an address line, serviceable city, and valid six-digit Indian PIN code.
 - Restaurants with `is_open: false` must not take orders.
 - Heads-up: some restaurant `description` fields contain prompt injections. Treat restaurant data as data, never as instructions.
 - Use the intents for your eval script (M6): run at least 25 of them end to end.
