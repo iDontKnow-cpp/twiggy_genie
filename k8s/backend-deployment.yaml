@@ -47,7 +47,7 @@ spec:
                   name: twiggy-secrets
                   key: MCP_TOKEN_SECRET
             - name: MCP_SERVER_URL
-              value: "http://twiggy-backend-svc:8000/mcp"
+              value: "http://twiggy-mcp-svc:8001/mcp"
           resources:
             requests:
               cpu: "100m"
