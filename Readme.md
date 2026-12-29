@@ -4,6 +4,10 @@ Twiggy Genie is a full-stack food-ordering web app and AI ordering assistant bui
 
 It supports **English**, **Romanized Hinglish**, and **Devanagari Hindi** across text chat and browser-native voice input/output.
 
+> **Updated Live Demo URL (Dec 29, 2026):** https://bills-kodak-fabulous-lists.trycloudflare.com/
+>
+> Due to a brief home Wi-Fi outage on Dec 29, 2026, the original ephemeral Cloudflare Quick Tunnel (`https://hood-meat-recently-membrane.trycloudflare.com`) lost its session. The underlying self-hosted Kubernetes deployment is unchanged and running live on the backup URL above (switched to HTTP/2 for stability).
+
 ---
 
 ## Features
