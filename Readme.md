@@ -8,6 +8,7 @@ It supports **English**, **Romanized Hinglish**, and **Devanagari Hindi** across
 >
 > Due to a brief home Wi-Fi outage on Dec 29, 2026, the original ephemeral Cloudflare Quick Tunnel (`https://hood-meat-recently-membrane.trycloudflare.com`) lost its session. The underlying self-hosted Kubernetes deployment is unchanged and running live on the backup URL above (switched to HTTP/2 for stability).
 
+> **Known Issue:** Brief name resolution hiccups can occur occasionally—just wait a few seconds (about 5-10 secs) and refresh; it will recover on its own.
 ---
 
 ## Features
